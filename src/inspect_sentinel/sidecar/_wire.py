@@ -27,13 +27,21 @@ Format: TypeAlias = Literal[
     "openai-responses-compact",
     "google-generate-content",
     "google-stream-generate-content",
+    "anthropic-count-tokens",
+    "openai-responses-input-tokens",
+    "google-count-tokens",
 ]
-"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn. `google-generate-content` and `google-stream-generate-content` are Gemini's `generateContent` and `streamGenerateContent` methods, on the Gemini API or on Vertex AI: one request body, which the method alone says is answered whole or as a stream of server-sent events (`alt=sse`)."""
+"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn. `google-generate-content` and `google-stream-generate-content` are Gemini's `generateContent` and `streamGenerateContent` methods, on the Gemini API or on Vertex AI: one request body, which the method alone says is answered whole or as a stream of server-sent events (`alt=sse`). `anthropic-count-tokens`, `openai-responses-input-tokens` and `google-count-tokens` count the tokens of a request without calling a model: Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and Gemini's `countTokens` take a request written as for Messages, Responses and `generateContent`, and answer with a count."""
 
 GOOGLE_FORMATS: frozenset[Format] = frozenset(
     {"google-generate-content", "google-stream-generate-content"}
 )
-"""The formats of Gemini's methods, whose requests and replies are read alike."""
+"""The formats of Gemini's methods that call a model, whose requests and replies are read alike."""
+
+COUNT_FORMATS: frozenset[Format] = frozenset(
+    {"anthropic-count-tokens", "openai-responses-input-tokens", "google-count-tokens"}
+)
+"""The formats of the methods that count a request's tokens, whose reply is a count and never a turn."""
 
 # the line endings an event stream may use. str.splitlines breaks at more,
 # some of which JSON allows unescaped inside a string
@@ -178,6 +186,10 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
 async def _read_reply(
     provider: str, content_type: str, body: bytes, format: Format | None
 ) -> ModelOutput:
+    if format in COUNT_FORMATS:
+        raise UnreadableError(
+            "The reply is a token count, which is read as a count and never as a turn."
+        )
     if format == "anthropic-messages" or (format is None and provider == "anthropic"):
         from . import _anthropic
 
@@ -196,6 +208,70 @@ async def _read_reply(
             compaction=None if format is None else format == "openai-responses-compact",
         )
     raise UnreadableError(f"There is no reader for provider {provider!r}.")
+
+
+# For each format that counts tokens: the field that holds the count, and
+# every field its reply may hold. A count's reply holds nothing a model said,
+# so one that holds anything else isn't read as a count.
+_COUNTS: dict[Format, tuple[str, frozenset[str]]] = {
+    "anthropic-count-tokens": (
+        "input_tokens",
+        frozenset({"input_tokens", "context_management"}),
+    ),
+    "openai-responses-input-tokens": (
+        "input_tokens",
+        frozenset({"object", "input_tokens"}),
+    ),
+    "google-count-tokens": (
+        "totalTokens",
+        frozenset(
+            {
+                "totalTokens",
+                "cachedContentTokenCount",
+                "promptTokensDetails",
+                "cacheTokensDetails",
+                "totalBillableCharacters",
+            }
+        ),
+    ),
+}
+
+
+def read_count(content_type: str, body: bytes, format: Format) -> int:
+    """Read the reply of a method that counts a request's tokens into the count.
+
+    Args:
+        content_type: The reply's `content-type`.
+        body: The whole reply body.
+        format: Which of `COUNT_FORMATS` the request was written in.
+
+    Raises:
+        UnreadableError: If the reply is a stream, or not a count in the format, as one that holds a field a count's reply doesn't is not.
+    """
+    from ._exchange import is_event_stream
+
+    if is_event_stream(content_type):
+        raise UnreadableError("The token count's reply is a stream, which it never is.")
+    reply = json_object(body, "reply")
+    name, fields = _COUNTS[format]
+    extra = reply.keys() - fields
+    if extra:
+        raise UnreadableError(
+            f"The token count's reply holds a field that a count's doesn't: {sorted(extra)[0]!r}."
+        )
+    if (
+        format == "openai-responses-input-tokens"
+        and reply.get("object") != "response.input_tokens"
+    ):
+        raise UnreadableError(
+            "The token count's reply is not an OpenAI 'response.input_tokens'."
+        )
+    # Gemini's API leaves out a count of 0, as its JSON leaves out any number
+    # that is 0
+    count: object = reply.get(name, 0 if format == "google-count-tokens" else None)
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise UnreadableError("The token count's reply holds no count.")
+    return count
 
 
 @dataclass(frozen=True)
@@ -774,7 +850,7 @@ def request_format(provider: str, body: bytes, format: Format | None = None) -> 
 
 
 def request_stream(body: bytes, format: Format | None = None) -> bool | None:
-    """Whether a request asks for its reply as a stream. A request with no `stream`, or a null one, asks for a whole reply. A Gemini request asks by its method, which its format names, and not in its body.
+    """Whether a request asks for its reply as a stream. A request with no `stream`, or a null one, asks for a whole reply. A Gemini request asks by its method, which its format names, and not in its body, and a token count is never answered with a stream.
 
     Returns:
         True for a `stream` of true; False for false, null or none at all; None for a `stream` that is none of the three, such as 0 or `"true"`, which names no mode.
@@ -785,6 +861,8 @@ def request_stream(body: bytes, format: Format | None = None) -> bool | None:
     stream: object = json_object(body, "request").get("stream")
     if format in GOOGLE_FORMATS:
         return format == "google-stream-generate-content"
+    if format in COUNT_FORMATS:
+        return False
     if stream is None:
         return False
     # a bool is an int, so 0 and 1 are told from false and true by type
@@ -944,10 +1022,13 @@ def check_internal_kept(
 def bound_body(provider: str, body: bytes, format: Format | None = None) -> bytes:
     """The form of a request's body that a paused model call is bound to. A later try of the call must have the same bound body. It is the body as written, without what a client changes from one try to the next when that doesn't change what the model is sent.
 
-    That is Anthropic's `cache_control`, at the places where the Messages API reads it: on the request itself, and on each system block, tool, message content block and tool result content block. inspect_ai's Anthropic client moves a sample's prompt cache to the one-hour TTL once five minutes have passed since the sample's last cached request. A person's review often takes longer than that, so later tries of the call carry a different `cache_control`. A `cache_control` key anywhere else, such as in a tool's schema, a call's input or a tool's result, is part of the request's own data and stays bound. A body in any other format, or one that can't be read, is bound as written.
+    That is Anthropic's `cache_control`, at the places where the Messages API reads it: on the request itself, and on each system block, tool, message content block and tool result content block, in a request for a reply or for a count of its tokens. inspect_ai's Anthropic client moves a sample's prompt cache to the one-hour TTL once five minutes have passed since the sample's last cached request. A person's review often takes longer than that, so later tries of the call carry a different `cache_control`. A `cache_control` key anywhere else, such as in a tool's schema, a call's input or a tool's result, is part of the request's own data and stays bound. A body in any other format, or one that can't be read, is bound as written.
     """
     try:
-        if request_format(provider, body, format) != "anthropic-messages":
+        if request_format(provider, body, format) not in (
+            "anthropic-messages",
+            "anthropic-count-tokens",
+        ):
             return body
         request = json_object(body, "request")
     except UnreadableError:
@@ -1347,7 +1428,7 @@ def _api_of(format: Format) -> _Api:
     from . import _inspect_ai
 
     match format:
-        case "anthropic-messages":
+        case "anthropic-messages" | "anthropic-count-tokens":
             from . import _anthropic
 
             return _Api(
@@ -1379,7 +1460,11 @@ def _api_of(format: Format) -> _Api:
                 _openai.chat_results_in,
                 _openai.chat_pick,
             )
-        case "openai-responses" | "openai-responses-compact":
+        case (
+            "openai-responses"
+            | "openai-responses-compact"
+            | "openai-responses-input-tokens"
+        ):
             from . import _openai
 
             return _Api(
@@ -1397,7 +1482,11 @@ def _api_of(format: Format) -> _Api:
                 _openai.responses_put_back_from_plain,
                 _openai.responses_result_as,
             )
-        case "google-generate-content" | "google-stream-generate-content":
+        case (
+            "google-generate-content"
+            | "google-stream-generate-content"
+            | "google-count-tokens"
+        ):
             from . import _google
 
             return _Api(

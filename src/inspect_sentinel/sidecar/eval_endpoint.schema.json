@@ -2048,12 +2048,15 @@
           "type": "string"
         },
         "format": {
-          "description": "The API format of the request, which is also the format of the reply.",
+          "description": "The API format of the request, which is also the format of the reply: a count, for a request that counts tokens.",
           "enum": [
             "anthropic-messages",
             "openai-chat",
             "openai-responses",
-            "google-generate-content"
+            "google-generate-content",
+            "anthropic-count-tokens",
+            "openai-responses-input-tokens",
+            "google-count-tokens"
           ],
           "title": "Format",
           "type": "string"

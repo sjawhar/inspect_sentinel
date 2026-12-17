@@ -470,7 +470,9 @@ class _Exchange:
                 self._request_encoding,
             )
         self._model = (
-            _path_model(self._path) if self._format in GOOGLE_FORMATS else _model(body)
+            _path_model(self._path)
+            if self._format in GOOGLE_FORMATS or self._format == "google-count-tokens"
+            else _model(body)
         )
         request = Request(
             id=self._id,

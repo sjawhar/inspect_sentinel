@@ -23,7 +23,10 @@
                 "openai-responses",
                 "openai-responses-compact",
                 "google-generate-content",
-                "google-stream-generate-content"
+                "google-stream-generate-content",
+                "anthropic-count-tokens",
+                "openai-responses-input-tokens",
+                "google-count-tokens"
               ],
               "type": "string"
             },
@@ -32,7 +35,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, and a Gemini body is not read.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens.",
           "title": "Format"
         },
         "model": {
@@ -171,7 +174,10 @@
                 "openai-responses",
                 "openai-responses-compact",
                 "google-generate-content",
-                "google-stream-generate-content"
+                "google-stream-generate-content",
+                "anthropic-count-tokens",
+                "openai-responses-input-tokens",
+                "google-count-tokens"
               ],
               "type": "string"
             },
@@ -180,7 +186,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, and a Gemini body is not read.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens.",
           "title": "Format"
         },
         "model": {
@@ -258,7 +264,10 @@
                 "openai-responses",
                 "openai-responses-compact",
                 "google-generate-content",
-                "google-stream-generate-content"
+                "google-stream-generate-content",
+                "anthropic-count-tokens",
+                "openai-responses-input-tokens",
+                "google-count-tokens"
               ],
               "type": "string"
             },
@@ -267,7 +276,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, and a Gemini body is not read.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens.",
           "title": "Format"
         },
         "model": {

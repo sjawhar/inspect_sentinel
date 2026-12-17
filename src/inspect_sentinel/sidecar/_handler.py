@@ -179,6 +179,7 @@ from ._state import (
     resolve_input,
 )
 from ._wire import (
+    COUNT_FORMATS,
     Amendment,
     Edited,
     Edits,
@@ -193,6 +194,7 @@ from ._wire import (
     grows,
     held_rejections,
     offered,
+    read_count,
     read_opening,
     read_reply_noted,
     read_request,
@@ -2991,6 +2993,11 @@ class Handler:
                 if not held.stream
                 else "The reply is not a stream, which the request asked for."
             )
+        if held.format in COUNT_FORMATS:
+            # A token count's reply is a count. No model made it, so it holds
+            # no turn to judge: its request was judged, as a model's is.
+            read_count(reply.content_type, reply.body, held.format)
+            return self._ended_meanwhile(held, run) or Pass()
         conversation = run.conversations.setdefault(held.conversation, Conversation())
         # what the reply is read from, which an edit of it is read back from
         start = conversation.noted

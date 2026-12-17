@@ -238,8 +238,11 @@ class ReplyRecord(BaseModel):
         "openai-chat",
         "openai-responses",
         "google-generate-content",
+        "anthropic-count-tokens",
+        "openai-responses-input-tokens",
+        "google-count-tokens",
     ] = Field(
-        description="The API format of the request, which is also the format of the reply."
+        description="The API format of the request, which is also the format of the reply: a count, for a request that counts tokens."
     )
     stream: bool = Field(description="Whether the body is a stream of events.")
 

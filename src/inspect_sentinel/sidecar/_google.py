@@ -65,23 +65,27 @@ _FIELDS = {
 # any field, and that are read here only in camel case: the system
 # instruction, and what inspect_ai's readers of the tool choice and the
 # configuration read in camel case first. Content cached at the provider is
-# sent the model with the request, and is never in it to be read.
+# sent the model with the request, and is never in it to be read. A token
+# count may wrap a whole `generateContent` request, which is read only
+# unwrapped, as the request it is.
 _NOT_READ = {
     "system_instruction": "a system instruction in snake case",
     "tool_config": "a tool configuration in snake case",
     "generation_config": "a generation configuration in snake case",
     "cachedContent": "cached content",
     "cached_content": "cached content",
+    "generateContentRequest": "a generateContent request wrapped in it",
+    "generate_content_request": "a generateContent request wrapped in it",
 }
 
 
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
-    contents = request.get("contents")
-    if not isinstance(contents, list):
-        raise UnreadableError("The request has no list of contents.")
     for field, what in _NOT_READ.items():
         if field in request:
             raise UnreadableError(f"The request holds {what}, which isn't read.")
+    contents = request.get("contents")
+    if not isinstance(contents, list):
+        raise UnreadableError("The request has no list of contents.")
     system = _system(request.get("systemInstruction"))
     messages: list[ChatMessage] = (
         [ChatMessageSystem(content=system)] if system is not None else []
