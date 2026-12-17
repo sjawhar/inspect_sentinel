@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import base64
-import binascii
 import copy
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
@@ -104,7 +102,11 @@ async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
     return messages
 
 
-async def read_reply(content_type: str, body: bytes) -> ModelOutput:
+async def read_reply(
+    content_type: str, body: bytes, earlier: Collection[str]
+) -> ModelOutput:
+    # `earlier`: the ids of the calls of the request the reply answers, after
+    # which its calls are given theirs (`identified`)
     if is_event_stream(content_type):
         response = await _stream(body)
     else:
@@ -113,21 +115,14 @@ async def read_reply(content_type: str, body: bytes) -> ModelOutput:
         response = chunk(reply)
     _check_code(response)
     calls = _calls_of(response)
-    for part, id in zip(
-        calls,
-        _ids(
-            [
-                (
-                    part.function_call.id,
-                    part.function_call.name,
-                    part.function_call.args,
-                    part.thought_signature,
-                )
-                for part in calls
-            ]
-        ),
-        strict=True,
-    ):
+    ids = _ids(
+        [
+            (part.function_call.id, part.function_call.name, part.function_call.args)
+            for part in calls
+        ],
+        set(earlier),
+    )
+    for part, id in zip(calls, ids, strict=True):
         part.function_call.id = id
     try:
         # an object, not a dict, so that the converter doesn't validate it again
@@ -170,11 +165,13 @@ async def rejected_turn(
 def identified(contents: list[Any]) -> list[Any]:
     """`contents` with each function call and response given the id that it is known by, and each content its role.
 
-    A call is known by the id Gemini gave it, where it gave one. Otherwise its id is made from every call of its turn, in order, and its place among them: a client keeps each call of a turn as it was, with its arguments and its thought signature, though it may join or leave out the turn's text and thoughts. So the call has the same id in the reply and in each later request that holds it. A response is known by the id the client gave it, or else by the first call of the turn before it to that function that no earlier response answers, as Gemini pairs them. A response that answers no call keeps no id.
+    A call is known by the id Gemini gave it, where it gave one. Otherwise its id is made from the name and arguments of every call of its turn, in order, its place among them, and the turn's occurrence: the least number, from 0, that gives none of the turn's calls an id that a call of an earlier turn has. So like turns, as when a tool is called again, have ids of their own. A reply's calls are given ids so too, after the turns of the request it answers (`read_reply`), and a client keeps the name and arguments of each call of a turn, though it may join or leave out the turn's text, thoughts and thought signatures. So a call has the same id in the reply and in each later request that holds it after the same turns. A response is known by the id the client gave it, or else by the first call of the turn before it to that function that no earlier response answers, as Gemini pairs them. A response that answers no call keeps no id.
     """
     written: list[Any] = []
     # the calls of the latest turn that no response answers yet, by function
     waiting: dict[str, list[str]] = {}
+    # the ids of the calls of the turns so far
+    used: set[str] = set()
     for content in contents:
         if not isinstance(content, dict):
             written.append(content)
@@ -191,7 +188,7 @@ def identified(contents: list[Any]) -> list[Any]:
             places = [
                 index for index, part in enumerate(listed) if _call(part) is not None
             ]
-            ids = _ids([_said(listed[index]) for index in places])
+            ids = _ids([_said(listed[index]) for index in places], used)
             for index, id in zip(places, ids, strict=True):
                 part = cast("dict[str, Any]", listed[index])
                 call = cast("dict[str, Any]", part["functionCall"])
@@ -203,18 +200,20 @@ def identified(contents: list[Any]) -> list[Any]:
     return written
 
 
-def edit_reply(content_type: str, body: bytes, edits: Edits) -> bytes:
-    """A reply with the function calls of `edits` taken out or given new arguments, streamed or not. Each call left in it is written with the id it was read with, which the client sends back with the call and its response, so that the edited turn's calls keep their ids.
+def edit_reply(
+    content_type: str, body: bytes, edits: Edits, earlier: Collection[str]
+) -> bytes:
+    """A reply with the function calls of `edits` taken out or given new arguments, streamed or not. Each call left in it is written with the id it was read with, after the calls of `earlier` (`read_reply`), which the client sends back with the call and its response, so that the edited turn's calls keep their ids.
 
     Raises:
         UnreadableError: If the reply doesn't hold every call of `edits`.
     """
     if is_event_stream(content_type):
-        return _edit_stream(written_events(body), edits)
+        return _edit_stream(written_events(body), edits, earlier)
     reply = json_object(body, "reply")
     parts = _parts_of(reply)
     edited, found = _edited(
-        [(0, index, part) for index, part in enumerate(parts)], edits
+        [(0, index, part) for index, part in enumerate(parts)], edits, earlier
     )
     check_found(found, edits)
     if not edited:
@@ -352,14 +351,16 @@ async def _stream(body: bytes) -> Any:
     return response
 
 
-def _edit_stream(events: list[StreamEvent], edits: Edits) -> bytes:
+def _edit_stream(
+    events: list[StreamEvent], edits: Edits, earlier: Collection[str]
+) -> bytes:
     # each call comes whole, in one part of one event
     placed = [
         (at, index, part)
         for at, event in enumerate(events)
         for index, part in enumerate(_parts_of(event.data))
     ]
-    edited, found = _edited(placed, edits)
+    edited, found = _edited(placed, edits, earlier)
     check_found(found, edits)
     written: list[StreamEvent] = []
     for at, event in enumerate(events):
@@ -382,14 +383,14 @@ def _edit_stream(events: list[StreamEvent], edits: Edits) -> bytes:
 
 
 def _edited(
-    placed: list[tuple[int, int, object]], edits: Edits
+    placed: list[tuple[int, int, object]], edits: Edits, earlier: Collection[str]
 ) -> tuple[dict[tuple[int, int], object], list[str]]:
     # Each call's part, by where it is, as it is written: with its id, with
     # new arguments for a call changed, or None for one taken out. Every call
     # is written with its id, since the id made for a call without one is
-    # made from every call of the turn.
+    # made from every call of the turn and the ids of the turns before it.
     calls = [(at, index, part) for at, index, part in placed if _call(part) is not None]
-    ids = _ids([_said(part) for _, _, part in calls])
+    ids = _ids([_said(part) for _, _, part in calls], set(earlier))
     edited: dict[tuple[int, int], object] = {}
     found: list[str] = []
     for (at, index, part), id in zip(calls, ids, strict=True):
@@ -406,29 +407,37 @@ def _edited(
     return edited, found
 
 
-def _ids(calls: Sequence[tuple[object, object, object, object]]) -> list[str]:
-    # each call's id, from its id, name, arguments and thought signature
+def _ids(calls: Sequence[tuple[object, object, object]], used: set[str]) -> list[str]:
+    # Each call's id: its own, or one made from the name and arguments of
+    # every call of the turn, its place among them, and the turn's
+    # occurrence, the least that gives no call an id of `used`, which holds
+    # the ids of the turns before it. The turn's ids are added to `used`.
     turn = json.dumps(
-        [[name, _numbers(args), _signature(signed)] for _, name, args, signed in calls],
-        sort_keys=True,
+        [[name, _numbers(args)] for _, name, args in calls], sort_keys=True
     )
-    return [
-        id
-        if isinstance(id, str) and id
-        else "call_" + hashlib.sha256(f"{turn}\n{place}".encode()).hexdigest()[:24]
-        for place, (id, _, _, _) in enumerate(calls)
+    own = [id if isinstance(id, str) and id else None for id, _, _ in calls]
+
+    def made(occurrence: int, place: int) -> str:
+        said = f"{turn}\n{occurrence}\n{place}"
+        return "call_" + hashlib.sha256(said.encode()).hexdigest()[:24]
+
+    occurrence = 0
+    while any(
+        id is None and made(occurrence, place) in used for place, id in enumerate(own)
+    ):
+        occurrence += 1
+    ids = [
+        id if id is not None else made(occurrence, place)
+        for place, id in enumerate(own)
     ]
+    used.update(ids)
+    return ids
 
 
-def _said(part: object) -> tuple[object, object, object, object]:
-    # a call's id, name, arguments and thought signature, as JSON says them
+def _said(part: object) -> tuple[object, object, object]:
+    # a call's id, name and arguments, as JSON says them
     call = _call(part) or {}
-    return (
-        call.get("id"),
-        call.get("name"),
-        call.get("args"),
-        cast("dict[str, Any]", part).get("thoughtSignature"),
-    )
+    return call.get("id"), call.get("name"), call.get("args")
 
 
 def _numbers(value: object) -> object:
@@ -444,20 +453,6 @@ def _numbers(value: object) -> object:
     if isinstance(value, list):
         return [_numbers(item) for item in cast("list[object]", value)]
     return value
-
-
-def _signature(value: object) -> str | None:
-    # A thought signature's bytes, in hex. Gemini writes it in base64, and
-    # google-genai's Python SDK writes it back in URL-safe base64.
-    if isinstance(value, str):
-        try:
-            value = base64.b64decode(
-                value.replace("-", "+").replace("_", "/") + "=" * (-len(value) % 4),
-                validate=True,
-            )
-        except binascii.Error:
-            return value
-    return value.hex() if isinstance(value, bytes) else None
 
 
 def _answered(part: object, waiting: dict[str, list[str]]) -> object:

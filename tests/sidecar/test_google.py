@@ -12,7 +12,21 @@ from inspect_ai.model import (
 )
 from inspect_ai.tool import ToolFunction
 
-from inspect_sentinel.sidecar import Handler, UnreadableError, read_reply, read_request
+from inspect_sentinel._context import Context
+from inspect_sentinel._decorators import protocol
+from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._step import AfterToolCall, BeforeToolCall, Step
+from inspect_sentinel._types import Protocol
+from inspect_sentinel.sidecar import (
+    Handler,
+    Pass,
+    Replace,
+    Reply,
+    Request,
+    UnreadableError,
+    read_reply,
+    read_request,
+)
 from inspect_sentinel.sidecar._errors import error_body, error_event
 from inspect_sentinel.sidecar._exchange import Refuse
 from inspect_sentinel.sidecar._wire import Format, offered, sdk_events
@@ -167,26 +181,162 @@ async def test_a_response_answers_its_call_by_id_or_else_by_function_in_order() 
     assert told == {"g": second.id, "2": "own", "1": first.id, "none": None}
 
 
-@pytest.mark.anyio
-async def test_like_calls_of_two_turns_are_told_apart_by_their_signatures() -> None:
-    def turn(signature: str) -> dict[str, Any]:
-        call: dict[str, Any] = {"functionCall": {"name": "ls", "args": {}}}
-        return {"role": "model", "parts": [call | {"thoughtSignature": signature}]}
+def _lookup(*cities: str, signature: str | None = None) -> dict[str, Any]:
+    """The model's content that looks up the weather of each city at once, with no ids, and a thought signature on the first call if given."""
+    parts: list[dict[str, Any]] = [
+        {"functionCall": {"name": "get_weather", "args": {"location": city}}}
+        for city in cities
+    ]
+    if signature is not None:
+        parts[0]["thoughtSignature"] = signature
+    return {"role": "model", "parts": parts}
 
-    messages = await _read(
-        turn("c2lnbmF0dXJlLTE="),
-        _answered("a"),
-        turn("c2lnbmF0dXJlLTI="),
-        _answered("b"),
-    )
 
-    ids = [
+def _ids(messages: list[ChatMessage]) -> tuple[list[str], list[str | None]]:
+    """The id of each call, and the id each result names, in order."""
+    return [
         call.id
         for m in messages
         if isinstance(m, ChatMessageAssistant)
         for call in m.tool_calls or []
+    ], [m.tool_call_id for m in messages if isinstance(m, ChatMessageTool)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "signatures",
+    [(None, None), ("c2lnbmF0dXJlLTE=", "c2lnbmF0dXJlLTI=")],
+    ids=["unsigned", "signed"],
+)
+async def test_like_turns_have_ids_of_their_own(
+    signatures: tuple[str | None, str | None],
+) -> None:
+    first, second = signatures
+
+    calls, told = _ids(
+        await _read(
+            _lookup("Paris", signature=first),
+            _answered("Sun."),
+            _lookup("Paris", signature=second),
+            _answered("Rain."),
+        )
+    )
+
+    assert len(set(calls)) == 2 and told == calls
+
+
+@pytest.mark.anyio
+async def test_like_calls_of_one_turn_have_ids_of_their_own() -> None:
+    calls, told = _ids(
+        await _read(_lookup("Paris", "Paris"), _answered("Sun.", "Rain."))
+    )
+
+    assert len(set(calls)) == 2 and told == calls
+
+
+def _asked(id: str, *contents: dict[str, Any]) -> Request:
+    return Request(
+        id=id,
+        provider="google",
+        model="gemini-test",
+        user="user-1",
+        body=json.dumps(gemini_request(contents)).encode(),
+        format=_WHOLE,
+    )
+
+
+def _replied(id: str, turn: dict[str, Any]) -> Reply:
+    body = {"candidates": [{"content": turn, "finishReason": "STOP"}]}
+    return Reply(
+        id=id,
+        provider="google",
+        model="gemini-test",
+        user="user-1",
+        status=200,
+        content_type=JSON,
+        body=json.dumps(body).encode(),
+        format=_WHOLE,
+    )
+
+
+@protocol
+def notes_calls(seen: list[tuple[str, str]]) -> Protocol:
+    """Let everything go, noting the id of the call of each step that has one, by the step's kind."""
+
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        if isinstance(step, BeforeToolCall | AfterToolCall):
+            seen.append((type(step).__name__, step.call.id))
+        return None
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_request_that_repeats_a_turn_is_judged() -> None:
+    call, result = _lookup("Paris"), _answered("Sun.")
+
+    answer = await Handler(weather_rule()).request(
+        _asked("x", call, result, call, result)
+    )
+
+    assert answer == Pass()
+
+
+@pytest.mark.anyio
+async def test_a_call_keeps_the_id_of_its_reply_in_later_requests() -> None:
+    seen: list[tuple[str, str]] = []
+    handler = Handler(notes_calls(seen))
+    call, result = _lookup("Paris"), _answered("Sun.")
+
+    assert await handler.request(_asked("1")) == Pass()
+    assert await handler.reply(_replied("1", call)) == Pass()
+    # the same request sent again, and the same reply
+    assert await handler.request(_asked("2")) == Pass()
+    assert await handler.reply(_replied("2", call)) == Pass()
+    assert await handler.request(_asked("3", call, result)) == Pass()
+    assert await handler.reply(_replied("3", call)) == Pass()
+    assert await handler.request(_asked("4", call, result, call, result)) == Pass()
+    # a client that trimmed its history from the front, which numbers its
+    # calls anew
+    assert await handler.request(_asked("5", call, result)) == Pass()
+
+    first, again, second = [id for kind, id in seen if kind == "BeforeToolCall"]
+    assert first == again != second
+    assert [id for kind, id in seen if kind == "AfterToolCall"] == [first, second]
+
+
+@pytest.mark.anyio
+async def test_a_turn_like_an_edited_one_has_ids_of_its_own() -> None:
+    handler = Handler(weather_rule("reject", "Tokyo"))
+    turn = _lookup("Paris", "Tokyo")
+
+    def handed(answer: Any) -> dict[str, Any]:
+        assert isinstance(answer, Replace)
+        return json.loads(answer.body)["candidates"][0]["content"]
+
+    await handler.request(_asked("1"))
+    first = handed(await handler.reply(_replied("1", turn)))
+    await handler.request(_asked("2", first, _answered("Sun.")))
+    second = handed(await handler.reply(_replied("2", turn)))
+    answer = await handler.request(
+        _asked("3", first, _answered("Sun."), second, _answered("Sun."))
+    )
+
+    # each edited turn holds Paris, written with its id
+    calls = [part["functionCall"] for part in first["parts"] + second["parts"]]
+    assert [call["args"]["location"] for call in calls] == ["Paris", "Paris"]
+    assert calls[0]["id"] != calls[1]["id"]
+    # the provider is sent both turns as the model made them
+    assert isinstance(answer, Replace)
+    put_back = [
+        part["functionCall"]["args"]["location"]
+        for content in json.loads(answer.body)["contents"]
+        for part in content["parts"]
+        if "functionCall" in part
     ]
-    assert len(set(ids)) == 2
+    assert put_back == ["Paris", "Tokyo", "Paris", "Tokyo"]
 
 
 @pytest.mark.anyio

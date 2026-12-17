@@ -4,7 +4,15 @@ import functools
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
@@ -144,6 +152,7 @@ async def read_reply_noted(
     format: Format | None = None,
     *,
     start: JsonValue | None = None,
+    call_ids: Collection[str] = (),
 ) -> tuple[ModelOutput, JsonValue | None]:
     """Read a reply body, as `read_reply` does, with what inspect_ai's converters noted while reading it.
 
@@ -155,11 +164,12 @@ async def read_reply_noted(
         body: The whole reply body.
         format: Which API the body is written in, if the proxy said.
         start: What was noted while reading the conversation's earlier replies. Anthropic can start a server tool in one reply and give its result in the next, which can't be read without it.
+        call_ids: The ids of the calls of the request the reply answers, as the client sent it. A Gemini call without an id is given one that none of them has, as a later request that holds the reply gives it.
     """
     from ._inspect_ai import noting
 
     with noting(start) as noted:
-        output = await _read_reply(provider, content_type, body, format)
+        output = await _read_reply(provider, content_type, body, format, call_ids)
     if output.choices:
         _check_parsed(output.message, "reply")
     return output, noted.value
@@ -184,7 +194,11 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
 
 
 async def _read_reply(
-    provider: str, content_type: str, body: bytes, format: Format | None
+    provider: str,
+    content_type: str,
+    body: bytes,
+    format: Format | None,
+    call_ids: Collection[str],
 ) -> ModelOutput:
     if format in COUNT_FORMATS:
         raise UnreadableError(
@@ -197,7 +211,7 @@ async def _read_reply(
     if format in GOOGLE_FORMATS:
         from . import _google
 
-        return await _google.read_reply(content_type, body)
+        return await _google.read_reply(content_type, body, call_ids)
     if format is not None or provider == "openai":
         from . import _openai
 
@@ -1192,6 +1206,7 @@ async def edit_reply(
     output: ModelOutput,
     *,
     start: JsonValue | None = None,
+    call_ids: Collection[str] = (),
 ) -> bytes:
     """Take tool calls out of a reply and change the arguments of others, as the provider wrote it, streamed or not.
 
@@ -1205,6 +1220,7 @@ async def edit_reply(
         edits: The calls to take out, and the calls to change.
         output: The reply as it was read.
         start: What was noted while reading the conversation's earlier replies, as the reply was read with.
+        call_ids: The ids of the calls of the request the reply answers, as the reply was read with.
 
     Raises:
         UnreadableError: If a call can't be changed as asked, or the edited reply doesn't read back as the reply with the edits made.
@@ -1218,7 +1234,7 @@ async def edit_reply(
     elif format in GOOGLE_FORMATS:
         from . import _google
 
-        edited = _google.edit_reply(content_type, body, edits)
+        edited = _google.edit_reply(content_type, body, edits, call_ids)
         # inspect_ai's reader marks each call's place in the message's content,
         # so a call taken out takes its mark with it
         output = _google.without_marks(output, edits.removed)
@@ -1234,7 +1250,7 @@ async def edit_reply(
     else:
         raise UnreadableError(f"There is no reader for provider {provider!r}.")
     with noting(start):
-        read = await _read_reply(provider, content_type, edited, format)
+        read = await _read_reply(provider, content_type, edited, format, call_ids)
     _check_edited(output, read, edits)
     return edited
 

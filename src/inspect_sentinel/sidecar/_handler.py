@@ -2718,7 +2718,7 @@ class Handler:
         client = messages
         # a conversation that holds two calls with one id can't be read, as
         # which of the two a result is of can't be told
-        _calls(client)
+        called = _calls(client)
         # A point this request doesn't continue from is kept for the requests
         # that do: a run's key is shared by conversations that open alike. A
         # client that was handed a rejected turn, as an Inspect eval is in the
@@ -2810,6 +2810,7 @@ class Handler:
             stream=stream,
             budget=budget,
             call=call,
+            call_ids=frozenset(called),
         )
         said = call_texts(request.provider, request.body, request.format)
         # a changed call's result is of the call that ran, whichever the client holds
@@ -3015,6 +3016,7 @@ class Handler:
             reply.body,
             _reply_format(held, reply),
             start=conversation.noted,
+            call_ids=held.call_ids,
         )
         # kept whatever is decided: the provider continues from what it sent
         conversation.noted = noted
@@ -3182,6 +3184,7 @@ class Handler:
             Edits(frozenset(reasons), modified),
             output,
             start=start,
+            call_ids=held.call_ids,
         )
         if not body.startswith(released):
             # what has gone out can't be taken back

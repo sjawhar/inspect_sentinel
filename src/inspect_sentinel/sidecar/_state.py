@@ -743,6 +743,8 @@ class Held:
     """The clock time left to the HTTP try that carried the request, which the judging of its reply is held to. None for a request kept by code that times nothing."""
     call: CallKey = ()
     """What tells the request's model call from every other, for the count of the calls being judged at once: a try of the same call has the same."""
+    call_ids: frozenset[str] = frozenset()
+    """The ids of the calls in the request as the client sent it. A Gemini reply's call without an id is given one that none of them has, as the client's next request gives it."""
 
     @property
     def sent(self) -> int:
