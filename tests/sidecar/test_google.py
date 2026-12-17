@@ -320,6 +320,35 @@ def _with_part(part: dict[str, Any], role: str = "user") -> dict[str, Any]:
             ),
             "'videoMetadata'",
         ),
+        (
+            gemini_request(
+                [
+                    {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "image/png",
+                                    "data": "iVBORw0KGgo=",
+                                },
+                                "thoughtSignature": "c2ln",
+                            }
+                        ],
+                    },
+                    {"role": "user", "parts": [{"text": "Continue."}]},
+                ]
+            ),
+            "media with a thought signature",
+        ),
+        (
+            _with_part(
+                {
+                    "fileData": {"mimeType": "application/pdf", "fileUri": "gs://a/b"},
+                    "thoughtSignature": "c2ln",
+                }
+            ),
+            "media with a thought signature",
+        ),
     ],
 )
 async def test_request_that_cannot_be_read(request_: dict[str, Any], says: str) -> None:
@@ -460,6 +489,22 @@ async def test_code_executed_by_the_provider_is_read() -> None:
     content = output.message.content
     assert isinstance(content, list)
     assert "tool_use" in [part.type for part in content]
+
+
+@pytest.mark.anyio
+async def test_signed_media_in_a_reply_is_read() -> None:
+    body = _reply_with(
+        part={
+            "inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="},
+            "thoughtSignature": "c2ln",
+        }
+    )
+
+    output = await read_reply("google", JSON, body, _WHOLE)
+
+    content = output.message.content
+    assert isinstance(content, list)
+    assert "image" in [part.type for part in content]
 
 
 def _offered(*tools: dict[str, Any], **fields: Any) -> Any:

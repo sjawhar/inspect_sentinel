@@ -37,9 +37,10 @@ from ._wire import (
 # contents, by role, and in a reply. They drop any other kind, or a part of a
 # kind they don't read in that place, without an error, so a body holding one
 # is unreadable here, rather than judged with part of it unseen. A part of any
-# kind can carry a thought signature, and text can be a thought. A server
-# tool's call and response in a reply, `toolCall` and `toolResponse`, are
-# left out too: the reply reader drops those of some tools. Kept in step with
+# kind can carry a thought signature, but for media in a request, and text can
+# be a thought. A server tool's call and response in a reply, `toolCall` and
+# `toolResponse`, are left out too: the reply reader drops those of some
+# tools. Kept in step with
 # content_from_google_parts() and tool_calls_from_google_parts() in
 # inspect_ai's src/inspect_ai/model/_google_convert.py, and with
 # completion_choice_from_candidate() in its
@@ -590,6 +591,16 @@ def _check_parts(parts: object, kinds: frozenset[str], what: str) -> None:
         if len(held) > 1:
             raise UnreadableError(
                 f"The {what} holds a part of more than one kind: {sorted(held)!r}."
+            )
+        if (
+            what == "request"
+            and "thoughtSignature" in found
+            and held & {"inlineData", "fileData"}
+        ):
+            # inspect_ai's request reader reads a signed part that isn't
+            # text as a thought alone, and drops its media
+            raise UnreadableError(
+                "The request holds media with a thought signature, which would not be read."
             )
         for kind in held & _FIELDS.keys():
             value: object = found[kind]
