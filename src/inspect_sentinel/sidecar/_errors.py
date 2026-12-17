@@ -10,7 +10,7 @@ from typing import Any, cast
 from ._exchange import Refuse
 from ._registration import UnregisteredSampleError
 from ._state import NotJudged
-from ._wire import Format, StreamEvent, TooLargeError, UnreadableError
+from ._wire import GOOGLE_FORMATS, Format, StreamEvent, TooLargeError, UnreadableError
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,23 @@ _ANTHROPIC_ERRORS = {
     529: "overloaded_error",
 }
 
+# the status Google's APIs name for an HTTP status, as an error from them
+# says it; any other client error is an invalid argument, and any other server
+# error an internal one
+_GOOGLE_STATUSES = {
+    400: "INVALID_ARGUMENT",
+    401: "UNAUTHENTICATED",
+    403: "PERMISSION_DENIED",
+    404: "NOT_FOUND",
+    409: "ABORTED",
+    429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
+    500: "INTERNAL",
+    501: "UNIMPLEMENTED",
+    503: "UNAVAILABLE",
+    504: "DEADLINE_EXCEEDED",
+}
+
 
 def refusal_for(ex: Exception, what: str, id: str, *, reply: bool) -> Refuse:
     """The refusal for a request or reply that couldn't be judged, with the status a proxy hook's failure would bring and a reason that never quotes the traffic.
@@ -93,6 +110,16 @@ def error_body(format: Format | None, status: int, message: str) -> dict[str, An
             status, "api_error" if status >= 500 else "invalid_request_error"
         )
         return {"type": "error", "error": {"type": kind, "message": message}}
+    if format in GOOGLE_FORMATS:
+        return {
+            "error": {
+                "code": status,
+                "message": message,
+                "status": _GOOGLE_STATUSES.get(
+                    status, "INTERNAL" if status >= 500 else "INVALID_ARGUMENT"
+                ),
+            }
+        }
     return {
         "error": {
             "message": message,
@@ -116,6 +143,9 @@ def error_event(
     status, message = bounded(refused.status), refused.message
     if format == "anthropic-messages":
         return _written(error_body(format, status, message), event="error")
+    if format in GOOGLE_FORMATS:
+        # google-genai's Python SDK raises on a chunk that is an error
+        return _written(error_body(format, status, message))
     code = _openai_code(status)
     error: dict[str, Any] = {
         "message": message,

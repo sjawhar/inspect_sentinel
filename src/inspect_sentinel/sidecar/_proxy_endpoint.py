@@ -58,7 +58,7 @@ PATH = "/proxy/v1"
 """The one path the endpoint serves. The `v1` is the version of its methods."""
 
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
-_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, or `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body."
+_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, or `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, and a Gemini body is not read."
 
 
 class JudgeRequestParams(BaseModel):

@@ -98,6 +98,11 @@ from ._config import CA_FILE, ENVOY_VERSION, MESSAGE_TIMEOUT, envoy_yaml
 )
 @click.option("--no-openai", is_flag=True, help="Leave OpenAI's routes out.")
 @click.option(
+    "--google",
+    metavar="URL",
+    help="Google's API for Gemini, such as https://generativelanguage.googleapis.com, or a Vertex AI region's. Its routes are left out unless it is given.",
+)
+@click.option(
     "--ca-file",
     default=CA_FILE,
     metavar="PATH",
@@ -150,6 +155,7 @@ def envoy_config_command(
     no_anthropic: bool,
     openai: str,
     no_openai: bool,
+    google: str | None,
     ca_file: str,
     max_body_bytes: int,
     message_timeout: float,
@@ -222,6 +228,7 @@ def envoy_config_command(
                 shim_port=shim_port,
                 anthropic=None if no_anthropic else anthropic,
                 openai=None if no_openai else openai,
+                google=google,
                 max_body_bytes=max_body_bytes,
                 message_timeout=message_timeout,
                 ca_file=ca_file,

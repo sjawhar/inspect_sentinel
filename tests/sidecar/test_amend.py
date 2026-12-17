@@ -6,7 +6,7 @@ import pytest
 from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
 from inspect_ai.tool import ToolCall
 
-from inspect_sentinel.sidecar._inspect_ai import noting
+from inspect_sentinel.sidecar._inspect_ai import google_anchored_call, noting
 from inspect_sentinel.sidecar._wire import (
     Edited,
     Format,
@@ -18,7 +18,7 @@ from inspect_sentinel.sidecar._wire import (
     read_request,
     rejection,
 )
-from tests.sidecar._traffic import JSON, message, openai_recorded, weather
+from tests.sidecar._traffic import JSON, gemini_reply, message, openai_recorded, weather
 
 # A reply in each API whose calls are Paris, Tokyo and Lima: (provider, body).
 _REPLIES: dict[Format, tuple[str, bytes]] = {
@@ -33,6 +33,7 @@ _REPLIES: dict[Format, tuple[str, bytes]] = {
     ),
     "openai-chat": ("openai", openai_recorded("chat")[1]),
     "openai-responses": ("openai", openai_recorded("responses")[1]),
+    "google-generate-content": ("google", gemini_reply("gemini")[1]),
 }
 
 _ASKED = "What is the weather in Paris, Tokyo and Lima?"
@@ -59,7 +60,7 @@ class _Turn:
 
 async def _turn(format: Format) -> _Turn:
     provider, body = _REPLIES[format]
-    output, noted = await read_reply_noted(provider, JSON, body)
+    output, noted = await read_reply_noted(provider, JSON, body, format)
     proposed = output.message
     _, tokyo, lima = proposed.tool_calls or []
     oslo = replace(lima, arguments={"location": "Oslo"})
@@ -76,18 +77,40 @@ async def _turn(format: Format) -> _Turn:
     return _Turn(format, provider, proposed, edited)
 
 
+def _said(format: Format, text: str) -> dict[str, Any]:
+    """A user's message saying `text`, as a request in the format holds it."""
+    if format == "google-generate-content":
+        return {"role": "user", "parts": [{"text": text}]}
+    return {"role": "user", "content": text}
+
+
 async def _request(
     turn: _Turn, calls: list[ToolCall] | None, results: list[ChatMessageTool]
 ) -> bytes:
     """A request a client sends after the turn: the question, then the turn as the client holds it with `calls`, then `results`. No turn when `calls` is None."""
-    entries: list[Any] = [{"role": "user", "content": _ASKED}]
+    entries: list[Any] = [_said(turn.format, _ASKED)]
     if calls is not None:
         held = turn.proposed.model_copy(update={"tool_calls": calls})
+        if turn.format == "google-generate-content" and isinstance(held.content, list):
+            # inspect_ai's reader marks the place of each call of a Gemini
+            # reply in its content, and its writer writes the calls there, so
+            # a client with no notes holds them as its calls are
+            held = held.model_copy(
+                update={
+                    "content": [
+                        item
+                        for item in held.content
+                        if google_anchored_call(item) is None
+                    ]
+                }
+            )
         # written as a client with no notes of its own writes it
         with noting():
             entries += await _api_of(turn.format).rejected_turn(held, results)
     if turn.format == "openai-responses":
         return json.dumps({"model": "gpt-5-mini", "input": entries}).encode()
+    if turn.format == "google-generate-content":
+        return json.dumps({"contents": entries}).encode()
     request: dict[str, Any] = {"model": "m", "messages": entries}
     if turn.format == "anthropic-messages":
         request["max_tokens"] = 1024
@@ -247,9 +270,11 @@ async def test_a_call_of_the_turn_elsewhere_is_unreadable(format: Format) -> Non
             turn, [turn.paris, turn.oslo], [_ran(turn.paris), _ran(turn.oslo)]
         )
     )
-    key = "input" if format == "openai-responses" else "messages"
+    key = {"openai-responses": "input", "google-generate-content": "contents"}.get(
+        format, "messages"
+    )
     # the turn moved one entry later than where it was handed
-    body[key].insert(1, {"role": "user", "content": "And one more thing."})
+    body[key].insert(1, _said(format, "And one more thing."))
 
     with pytest.raises(UnreadableError, match="where the turn isn't"):
         await _amended(turn, json.dumps(body).encode())
@@ -300,6 +325,10 @@ def _with_an_image(format: Format, result: dict[str, Any]) -> None:
                 "source": {"type": "base64", "media_type": "image/png", "data": _PNG},
             },
         ]
+    elif format == "google-generate-content":
+        result["functionResponse"]["parts"] = [
+            {"inlineData": {"mimeType": "image/png", "data": _PNG}}
+        ]
     elif format == "openai-chat":
         result["content"] = [
             {"type": "text", "text": result["content"]},
@@ -316,6 +345,12 @@ def _with_an_image(format: Format, result: dict[str, Any]) -> None:
 
 
 def _result_for(format: Format, body: dict[str, Any], id: str) -> dict[str, Any]:
+    if format == "google-generate-content":
+        for entry in body["contents"]:
+            for part in entry["parts"]:
+                if part.get("functionResponse", {}).get("id") == id:
+                    return part
+        raise AssertionError(f"no result for {id}")
     entries = body["input" if format == "openai-responses" else "messages"]
     for entry in entries:
         candidates = (

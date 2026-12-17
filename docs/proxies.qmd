@@ -34,8 +34,8 @@ python -m inspect_sentinel.sidecar.envoy > envoy.yaml
 
 If you write your own configuration, or add the sentinel to an existing one, it needs three kinds of route:
 
-1.  **Model calls, which the sentinel judges.** Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`. Each goes through Envoy's [external processing filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) (`ext_proc`), which calls the server's `--envoy-port`, then on to the provider. Each route also tells the server which API the request uses, in the `sentinel-format` and `sentinel-provider` gRPC metadata. Copy these from the helper's output.
-2.  **Token counting, which isn't judged.** Anthropic's `/v1/messages/count_tokens` and OpenAI's `/v1/responses/input_tokens` go straight to the provider, because they don't generate anything.
+1.  **Model calls, which the sentinel judges.** Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`. With `--google`, also a Gemini model's `generateContent`, and its `streamGenerateContent` with `alt=sse`, on the Gemini API or Vertex AI. Each goes through Envoy's [external processing filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter) (`ext_proc`), which calls the server's `--envoy-port`, then on to the provider. Each route also tells the server which API the request uses, in the `sentinel-format` and `sentinel-provider` gRPC metadata. Copy these from the helper's output.
+2.  **Token counting, which isn't judged.** Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and a Gemini model's `countTokens` go straight to the provider, because they don't generate anything.
 3.  **The sentinel's own endpoint.** `/sentinel/` goes to the server's `--port`, for [Inspect evals](server.qmd#inspect-eval).
 
 The helper answers every other path with a 404.
@@ -59,6 +59,7 @@ The helper's main options are:
 | `--sidecar-port` | 8900 | The sentinel server's `--port`, where Envoy forwards requests on `/sentinel/`. |
 | `--shim-port` | 8902 | The port the server opened with `--envoy-port`. Set both to the same number. |
 | `--anthropic`, `--openai` | The providers' APIs | The URL of each provider's API. `--no-anthropic` or `--no-openai` leaves out that provider's routes. |
+| `--google` | none | The URL of Google's API for Gemini, such as `https://generativelanguage.googleapis.com`, or a Vertex AI region's. Without it, Gemini's routes are left out. |
 | `--max-body-bytes` | 64 MiB | The largest request Envoy holds. Set it to match the sentinel server's `--max-body-bytes`. |
 | `--message-timeout` | 3600 seconds | How long Envoy waits for the sentinel to judge a request. 3600 is also the maximum. |
 | `--no-eval-endpoint` | off | Leave out the `/sentinel/` route. Use this when the sentinel server serves evals on a separate `--eval-port`. |

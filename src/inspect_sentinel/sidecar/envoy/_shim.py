@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from typing import Any, NamedTuple, TypeVar, cast, get_args
@@ -22,7 +23,7 @@ from .._reply_stream import (
     ReplyStream,
 )
 from .._tls import ServerTls
-from .._wire import Format
+from .._wire import GOOGLE_FORMATS, Format
 from ._metadata import (
     EXCHANGE_METADATA,
     FORMAT_METADATA,
@@ -220,6 +221,8 @@ class _Exchange:
         self._headers: dict[str, str] = {}
         self._sdk_headers: dict[str, str] = {}
         self._model = ""
+        # the request's path, which names a Gemini request's model
+        self._path = ""
         self._status = 0
         self._content_type = ""
         # The reply's headers as the provider sent them, without pseudo-headers
@@ -419,6 +422,7 @@ class _Exchange:
             name: value for name, value in received.items() if name in self._shown
         }
         self._envoy_request_id = received.get("x-request-id")
+        self._path = received.get(":path", "")
         # the handler reads the client's timeout from these, whatever is shown
         self._sdk_headers = {
             name: received[name] for name in SDK_HEADERS if name in received
@@ -465,7 +469,9 @@ class _Exchange:
                 self._id,
                 self._request_encoding,
             )
-        self._model = _model(body)
+        self._model = (
+            _path_model(self._path) if self._format in GOOGLE_FORMATS else _model(body)
+        )
         request = Request(
             id=self._id,
             provider=self._provider,
@@ -807,6 +813,16 @@ def _model(body: bytes) -> str:
         if isinstance(model, str):
             return model
     return ""
+
+
+# a Gemini model, as its method's path names it
+_GEMINI_MODEL = re.compile(r"/models/([^/:?]+):")
+
+
+def _path_model(path: str) -> str:
+    # the model a Gemini request's path names, as the proxy would name it
+    found = _GEMINI_MODEL.search(path)
+    return found.group(1) if found is not None else ""
 
 
 _MESSAGE_OVERHEAD = 1024 * 1024

@@ -2052,7 +2052,8 @@
           "enum": [
             "anthropic-messages",
             "openai-chat",
-            "openai-responses"
+            "openai-responses",
+            "google-generate-content"
           ],
           "title": "Format",
           "type": "string"

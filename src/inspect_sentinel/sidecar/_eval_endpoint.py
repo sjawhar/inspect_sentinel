@@ -233,7 +233,12 @@ class ReplyRecord(BaseModel):
     body: str = Field(
         description="The body, as base64: a whole JSON reply, or a streamed reply's events from first to last. It includes the sentinel's edits. Empty for a provider's error that was too large to keep."
     )
-    format: Literal["anthropic-messages", "openai-chat", "openai-responses"] = Field(
+    format: Literal[
+        "anthropic-messages",
+        "openai-chat",
+        "openai-responses",
+        "google-generate-content",
+    ] = Field(
         description="The API format of the request, which is also the format of the reply."
     )
     stream: bool = Field(description="Whether the body is a stream of events.")
@@ -1047,9 +1052,12 @@ def _reply_record(reply: JudgedReply) -> ReplyRecord:
         headers=dict(reply.headers),
         body=base64.b64encode(reply.body).decode(),
         # Inspect names no compaction's run, so an eval is never handed one;
-        # it is written in the Responses API
+        # it is written in the Responses API. Gemini's two methods are one
+        # API, and `stream` says which was asked.
         format="openai-responses"
         if reply.format == "openai-responses-compact"
+        else "google-generate-content"
+        if reply.format == "google-stream-generate-content"
         else reply.format,
         stream=reply.stream,
     )

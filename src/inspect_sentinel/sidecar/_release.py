@@ -7,7 +7,14 @@ import copy
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol, TypeAlias, cast
 
-from ._wire import LINE_END_KEPT, Format, StreamEvent, UnreadableError, stream_event
+from ._wire import (
+    GOOGLE_FORMATS,
+    LINE_END_KEPT,
+    Format,
+    StreamEvent,
+    UnreadableError,
+    stream_event,
+)
 
 
 class EventReader:
@@ -223,8 +230,57 @@ class ResponsesTurn:
         return "release" if kind in self._RELEASED[item_type] else "held"
 
 
+class GoogleTurn:
+    """A Gemini `streamGenerateContent` reply stream: a chunk that holds only text and thoughts of its one candidate goes out as it arrives.
+
+    Gemini sends no opening. google-genai's SDKs skip a blank line but read an SSE comment as a chunk they can't parse, so a comment is held, as a call is, and so is the chunk that finishes the turn.
+    """
+
+    # what a chunk, its candidate, its content and each of its parts may hold
+    # to go out as it arrives
+    _CHUNK = frozenset({"candidates", "usageMetadata", "modelVersion", "responseId"})
+    _CANDIDATE = frozenset({"content", "index"})
+    _CONTENT = frozenset({"parts", "role"})
+    _PART = frozenset({"text", "thought", "thoughtSignature"})
+
+    def place(self, event: StreamEvent) -> Role:
+        if all(not line for line, _ in event.lines):
+            return "filler"
+        data = event.data
+        if data is None or data.keys() - self._CHUNK:
+            return "held"
+        candidates: object = data.get("candidates")
+        if (
+            not isinstance(candidates, list)
+            or len(cast("list[object]", candidates)) != 1
+        ):
+            return "held"
+        candidate = cast("list[object]", candidates)[0]
+        if not isinstance(candidate, dict):
+            return "held"
+        entry = cast("dict[str, Any]", candidate)
+        content: object = entry.get("content")
+        if (
+            entry.keys() - self._CANDIDATE
+            or entry.get("index", 0) != 0
+            or not isinstance(content, dict)
+            or cast("dict[str, Any]", content).keys() - self._CONTENT
+            or cast("dict[str, Any]", content).get("role", "model") != "model"
+        ):
+            return "held"
+        parts: object = cast("dict[str, Any]", content).get("parts")
+        if not isinstance(parts, list) or not all(
+            isinstance(part, dict)
+            and not cast("dict[str, Any]", part).keys() - self._PART
+            and isinstance(cast("dict[str, Any]", part).get("text", ""), str)
+            for part in cast("list[object]", parts)
+        ):
+            return "held"
+        return "release"
+
+
 class ClientCheck:
-    """Gives each event released early to the provider SDK's own accumulator first, as a client's SDK will take it, so that an event it can't take is never sent."""
+    """Gives each event released early to the provider SDK's own accumulator first, as a client's SDK will take it, so that an event it can't take is never sent. Google's SDK has no accumulator, and builds each chunk alone."""
 
     def __init__(self, format: Format) -> None:
         self._format = format
@@ -241,7 +297,7 @@ class ClientCheck:
             )
 
             self._state = ResponseStreamState(input_tools=omit, text_format=omit)
-        else:
+        elif format not in GOOGLE_FORMATS:
             import inspect
 
             from anthropic.lib.streaming import (
@@ -282,6 +338,10 @@ class ClientCheck:
             self._state.handle_event(
                 construct_type(type_=cast(Any, ResponseStreamEvent), value=data)
             )
+        elif self._format in GOOGLE_FORMATS:
+            from ._google import chunk
+
+            chunk(data)
         elif data.get("type") not in ("ping", "error"):
             from anthropic._models import construct_type
             from anthropic.lib.streaming import (

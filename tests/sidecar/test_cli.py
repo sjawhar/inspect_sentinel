@@ -176,6 +176,7 @@ _WRITTEN_FROM: list[tuple[list[str], dict[str, Any]]] = [
     (["--no-anthropic"], {"anthropic": None}),
     (["--openai", "http://openai.test"], {"openai": "http://openai.test"}),
     (["--no-openai"], {"openai": None}),
+    (["--google", "http://google.test"], {"google": "http://google.test"}),
     (["--ca-file", "/etc/ssl/bundle.crt"], {"ca_file": "/etc/ssl/bundle.crt"}),
     (["--max-body-bytes", "1024"], {"max_body_bytes": 1024}),
     (["--message-timeout", "30"], {"message_timeout": 30.0}),

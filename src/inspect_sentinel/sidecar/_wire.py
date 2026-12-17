@@ -21,9 +21,19 @@ from pydantic import JsonValue
 from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
 
 Format: TypeAlias = Literal[
-    "anthropic-messages", "openai-chat", "openai-responses", "openai-responses-compact"
+    "anthropic-messages",
+    "openai-chat",
+    "openai-responses",
+    "openai-responses-compact",
+    "google-generate-content",
+    "google-stream-generate-content",
 ]
-"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn."""
+"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn. `google-generate-content` and `google-stream-generate-content` are Gemini's `generateContent` and `streamGenerateContent` methods, on the Gemini API or on Vertex AI: one request body, which the method alone says is answered whole or as a stream of server-sent events (`alt=sse`)."""
+
+GOOGLE_FORMATS: frozenset[Format] = frozenset(
+    {"google-generate-content", "google-stream-generate-content"}
+)
+"""The formats of Gemini's methods, whose requests and replies are read alike."""
 
 # the line endings an event stream may use. str.splitlines breaks at more,
 # some of which JSON allows unescaped inside a string
@@ -172,6 +182,10 @@ async def _read_reply(
         from . import _anthropic
 
         return await _anthropic.read_reply(content_type, body)
+    if format in GOOGLE_FORMATS:
+        from . import _google
+
+        return await _google.read_reply(content_type, body)
     if format is not None or provider == "openai":
         from . import _openai
 
@@ -759,8 +773,8 @@ def request_format(provider: str, body: bytes, format: Format | None = None) -> 
     return _request_format(provider, json_object(body, "request"), format)
 
 
-def request_stream(body: bytes) -> bool | None:
-    """Whether a request asks for its reply as a stream. A request with no `stream`, or a null one, asks for a whole reply.
+def request_stream(body: bytes, format: Format | None = None) -> bool | None:
+    """Whether a request asks for its reply as a stream. A request with no `stream`, or a null one, asks for a whole reply. A Gemini request asks by its method, which its format names, and not in its body.
 
     Returns:
         True for a `stream` of true; False for false, null or none at all; None for a `stream` that is none of the three, such as 0 or `"true"`, which names no mode.
@@ -769,6 +783,8 @@ def request_stream(body: bytes) -> bool | None:
         UnreadableError: If the body is not a JSON object.
     """
     stream: object = json_object(body, "request").get("stream")
+    if format in GOOGLE_FORMATS:
+        return format == "google-stream-generate-content"
     if stream is None:
         return False
     # a bool is an int, so 0 and 1 are told from false and true by type
@@ -1118,6 +1134,13 @@ async def edit_reply(
         from . import _anthropic
 
         edited = _anthropic.edit_reply(content_type, body, edits)
+    elif format in GOOGLE_FORMATS:
+        from . import _google
+
+        edited = _google.edit_reply(content_type, body, edits)
+        # inspect_ai's reader marks each call's place in the message's content,
+        # so a call taken out takes its mark with it
+        output = _google.without_marks(output, edits.removed)
     elif format is not None or provider == "openai":
         from . import _openai
 
@@ -1158,31 +1181,22 @@ def _check_edited(output: ModelOutput, edited: ModelOutput, edits: Edits) -> Non
 
 
 def sdk_events(
-    body: bytes, sdk: Literal["openai", "anthropic"]
+    body: bytes, sdk: Literal["openai", "anthropic", "google"]
 ) -> list[dict[str, Any]]:
     """The events a client of a provider's SDK is given from a reply stream.
 
-    The SDK's own stream decodes and dispatches them, so an event the SDK leaves out is left out here too: one after OpenAI's `[DONE]`, one the Anthropic SDK doesn't dispatch by its `event:` label, or one the stream ends before finishing.
+    The SDK's own stream decodes and dispatches them, so an event the SDK leaves out is left out here too: one after OpenAI's `[DONE]`, one the Anthropic SDK doesn't dispatch by its `event:` label, or one the stream ends before finishing. Google's SDK reads each line that doesn't begin `data: `, such as an SSE comment, as part of a JSON value of its own, as it reads an error the API sends unstreamed, so such a line is no event of its own.
 
     Raises:
         UnreadableError: If the SDK raises on the stream, as it does for an error from the provider, or if an event is not a JSON object.
     """
     import importlib
 
-    streaming: Any = importlib.import_module(f"{sdk}._streaming")
-    http: Any = getattr(streaming, "httpx2", None) or streaming.httpx
-    response = http.Response(
-        200,
-        content=body,
-        request=http.Request("POST", _NOWHERE),
-        headers={"content-type": "text/event-stream"},
-    )
-    stream = streaming.Stream(
-        cast_to=object, response=response, client=_sdk_client(sdk)
-    )
-    errors: Any = importlib.import_module(sdk).APIError
+    errors: Any = importlib.import_module(
+        "google.genai.errors" if sdk == "google" else sdk
+    ).APIError
     try:
-        events: list[object] = list(stream)
+        events = _google_events(body) if sdk == "google" else _events(body, sdk)
     except errors as ex:
         raise UnreadableError(
             "The reply stream ended in an error from the provider."
@@ -1207,6 +1221,44 @@ def sdk_events(
             f"The reply stream holds an event nested more than {MAX_DEPTH} deep."
         )
     return cast("list[dict[str, Any]]", events)
+
+
+def _events(body: bytes, sdk: str) -> list[object]:
+    import importlib
+
+    streaming: Any = importlib.import_module(f"{sdk}._streaming")
+    http: Any = getattr(streaming, "httpx2", None) or streaming.httpx
+    response = http.Response(
+        200,
+        content=body,
+        request=http.Request("POST", _NOWHERE),
+        headers={"content-type": "text/event-stream"},
+    )
+    stream = streaming.Stream(
+        cast_to=object, response=response, client=_sdk_client(sdk)
+    )
+    return list(stream)
+
+
+def _google_events(body: bytes) -> list[object]:
+    # As google-genai's client reads a stream: its response's segments, then
+    # an error for a segment that is one. Its stream takes the response alone,
+    # and no client.
+    import httpx
+    from google.genai import (
+        _api_client,  # pyright: ignore[reportPrivateUsage]
+        errors,
+    )
+
+    response = _api_client.HttpResponse(
+        {}, response_stream=httpx.Response(200, content=body)
+    )
+    events: list[object] = []
+    for segment in response.segments():
+        if json.dumps(segment).startswith('{"error":'):
+            raise errors.APIError(500, cast("dict[str, Any]", segment))
+        events.append(segment)
+    return events
 
 
 _NOWHERE = "http://sidecar.invalid"
@@ -1282,6 +1334,9 @@ class _Api:
     # can't be written as one.
     put_back_from_plain: Callable[[object], bool] | None = None
     result_as: Callable[[object | None, object], list[object] | None] | None = None
+    # For an API whose calls and results may come without ids: the entries
+    # of a conversation, each call and result given the id it is known by.
+    identified: Callable[[list[Any]], list[Any]] | None = None
 
 
 def _api(provider: str, request: dict[str, Any], format: Format | None) -> _Api:
@@ -1342,6 +1397,23 @@ def _api_of(format: Format) -> _Api:
                 _openai.responses_put_back_from_plain,
                 _openai.responses_result_as,
             )
+        case "google-generate-content" | "google-stream-generate-content":
+            from . import _google
+
+            return _Api(
+                "contents",
+                _google.read_request,
+                _inspect_ai.google_offered,
+                _google.rejected_turn,
+                _as_sent,
+                _google.turn_at,
+                _google.call_ids,
+                _google.call_of,
+                _google.result_of,
+                _google.results_in,
+                _google.pick,
+                identified=_google.identified,
+            )
 
 
 def _as_sent(entry: object) -> object:
@@ -1353,7 +1425,8 @@ def _conversation(request: dict[str, Any], api: _Api) -> list[Any]:
     if isinstance(entries, str):
         # the Responses API takes a lone user message as a string
         return [{"role": "user", "content": entries}]
-    return cast("list[Any]", entries) if isinstance(entries, list) else []
+    listed = cast("list[Any]", entries) if isinstance(entries, list) else []
+    return api.identified(listed) if api.identified is not None else listed
 
 
 def _request_format(
@@ -1370,4 +1443,10 @@ def _request_format(
         if "input" in request:
             return "openai-responses"
         raise UnreadableError("There is no reader for this OpenAI API.")
+    if provider == "google":
+        # the body says nothing of the method, which says whether the reply is
+        # a stream
+        raise UnreadableError(
+            "A Gemini request is read only in the format the proxy names, which says its method."
+        )
     raise UnreadableError(f"There is no reader for provider {provider!r}.")

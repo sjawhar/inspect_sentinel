@@ -7,13 +7,19 @@ from __future__ import annotations
 
 import functools
 import importlib
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, cast
 
-from inspect_ai.model import ChatMessage, GenerateConfig, Model, ModelUsage
+from inspect_ai.model import (
+    ChatMessage,
+    ContentReasoning,
+    GenerateConfig,
+    Model,
+    ModelUsage,
+)
 from inspect_ai.tool import (
     Tool,
     ToolCall,
@@ -346,6 +352,91 @@ def responses_offered(
     )
 
 
+def google_offered(
+    request: dict[str, Any],
+) -> tuple[list[ToolInfo], ToolChoice | None, GenerateConfig]:
+    """The tools, tool choice and configuration a Gemini `generateContent` request sends the model.
+
+    Asked of inspect_ai: as for `anthropic_offered`.
+    """
+    from inspect_ai.agent._bridge.google_api_impl import (
+        generate_config_from_google,
+        tool_choice_from_google_tool_config,
+        tools_from_google_tools,
+    )
+
+    def read(declaration: Any) -> list[ToolInfo | Tool]:
+        return tools_from_google_tools(
+            [declaration], cast(Any, _EVERY_PROVIDER), cast(Any, _EVERY_PROVIDER)
+        )
+
+    return (
+        _readable("google", request.get("tools"), read),
+        tool_choice_from_google_tool_config(request.get("toolConfig")),
+        generate_config_from_google(request.get("generationConfig", {})),
+    )
+
+
+async def google_contents(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
+    """Messages written as the `contents` of a Gemini request, as inspect_ai's Google provider writes them, in the API's JSON.
+
+    Asked of inspect_ai: a public function that writes messages in Gemini's format, as there is for OpenAI's.
+    """
+    from inspect_ai.model._providers.google import (  # pyright: ignore[reportMissingTypeStubs]
+        as_chat_messages,
+    )
+
+    contents = await as_chat_messages(_google_client(), list(messages))
+    return [
+        content.model_dump(mode="json", by_alias=True, exclude_none=True)
+        for content in contents
+    ]
+
+
+@functools.cache
+def _google_client() -> Any:
+    # inspect_ai's writer asks its client only to upload media that it can't
+    # send inline, so this one sends nothing anywhere
+    from google.genai.client import Client
+    from google.genai.types import HttpOptions
+
+    return Client(
+        api_key="unused", http_options=HttpOptions(base_url="http://sidecar.invalid")
+    )
+
+
+async def google_streamed(chunks: Iterable[Any]) -> tuple[Any, bool]:
+    """The response that a Gemini reply stream's chunks make, as inspect_ai's Google provider joins them, and whether the stream finished with a finish reason or prompt feedback. The response is None for a stream of no chunks.
+
+    Asked of inspect_ai: a public function that turns a provider's stream events into a `ModelOutput` (design/sidecar.md, "Asked of inspect_ai").
+    """
+    from inspect_ai.model._providers.google import (  # pyright: ignore[reportMissingTypeStubs]
+        _StreamedLeg,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    leg = _StreamedLeg()
+    for chunk in chunks:
+        await leg.add(chunk)
+    return leg.response(cut_off=False, continued=False), leg.finished
+
+
+def google_anchored_call(content: object) -> str | None:
+    """The id of the call that a content item of a Gemini reply's message stands for, where inspect_ai's reader made the item to keep the call's place and thought signature, or None.
+
+    Asked of inspect_ai: a public way to tell which reasoning items of a Gemini message belong to a call.
+    """
+    from inspect_ai.model._providers._google_reasoning import (  # pyright: ignore[reportMissingTypeStubs]
+        GEMINI_FUNCTION_CALL_ID_KEY,
+    )
+
+    if not isinstance(content, ContentReasoning) or not isinstance(
+        content.internal, dict
+    ):
+        return None
+    id = cast("dict[str, Any]", content.internal).get(GEMINI_FUNCTION_CALL_ID_KEY)
+    return id if isinstance(id, str) else None
+
+
 def _responses_tools(request: dict[str, Any]) -> list[Any]:
     # A client can declare tools in `additional_tools` items of its input,
     # rather than or as well as in `tools`. They are offered the model just
@@ -400,6 +491,15 @@ def _filled(api: str, declaration: object) -> object:
     elif api == "anthropic":
         if "input_schema" in found:
             return {"description": ""} | found
+    elif api == "google":
+        functions: object = found.get("functionDeclarations")
+        if isinstance(functions, list):
+            return found | {
+                "functionDeclarations": [
+                    _google_function(function)
+                    for function in cast("list[object]", functions)
+                ]
+            }
     elif kind == "function":
         return {"description": "", "parameters": _NO_PARAMETERS} | found
     elif kind == "custom":
@@ -414,6 +514,31 @@ def _filled(api: str, declaration: object) -> object:
                 "tools": [_filled(api, tool) for tool in cast("list[object]", inner)]
             }
     return found
+
+
+def _google_function(declaration: object) -> object:
+    # Gemini's own schema dialect, in `parameters`, names its types in upper
+    # case, as `OBJECT`, where JSON Schema, in `parametersJsonSchema`, and
+    # inspect_ai's reader name them in lower case
+    if not isinstance(declaration, dict):
+        return declaration
+    found = {"description": ""} | cast("dict[str, Any]", declaration)
+    if "parameters" in found:
+        found["parameters"] = _lower_types(found["parameters"])
+    return found
+
+
+def _lower_types(schema: object) -> object:
+    if isinstance(schema, list):
+        return [_lower_types(item) for item in cast("list[object]", schema)]
+    if not isinstance(schema, dict):
+        return schema
+    return {
+        key: value.lower()
+        if key == "type" and isinstance(value, str)
+        else _lower_types(value)
+        for key, value in cast("dict[str, object]", schema).items()
+    }
 
 
 def _complete(api: str, declaration: object) -> object:
@@ -468,7 +593,7 @@ def _readable(
             raise UnreadableError(
                 f"The request offers a tool that can't be read: {api} {_kind(declaration)}."
             ) from ex
-        if len(read_) < _declared(declaration):
+        if len(read_) < _declared(api, declaration):
             raise UnreadableError(
                 f"The request offers a tool that can't be read: {api} {_kind(declaration)}."
             )
@@ -476,11 +601,19 @@ def _readable(
     return tools
 
 
-def _declared(declaration: object) -> int:
+def _declared(api: str, declaration: object) -> int:
     # the tools in a declaration: a namespace's reader leaves out any of its
-    # tools it doesn't know, with a warning of its own
+    # tools it doesn't know, with a warning of its own, and a Gemini tool can
+    # declare functions and several of the provider's own tools at once, of
+    # which the reader reads only the first kind
     if isinstance(declaration, dict):
         found = cast("dict[str, Any]", declaration)
+        if api == "google":
+            functions: object = found.get("functionDeclarations")
+            listed = cast(
+                "list[object]", functions if isinstance(functions, list) else []
+            )
+            return len(listed) + len(found.keys() - {"functionDeclarations"})
         if found.get("type") == "namespace" and isinstance(found.get("tools"), list):
             return len(cast("list[object]", found["tools"]))
     return 1
@@ -490,5 +623,9 @@ def _kind(declaration: object) -> str:
     if isinstance(declaration, list):
         return "mcp_servers"
     if isinstance(declaration, dict):
-        return str(cast("dict[str, Any]", declaration).get("type", "custom"))
+        found = cast("dict[str, Any]", declaration)
+        if "type" not in found and len(found) == 1:
+            # a Gemini tool, named by the one field it declares
+            return next(iter(found))
+        return str(found.get("type", "custom"))
     return type(declaration).__name__

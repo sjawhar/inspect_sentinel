@@ -7,6 +7,7 @@ from inspect_sentinel.sidecar._release import (
     AnthropicTurn,
     ChatTurn,
     EventReader,
+    GoogleTurn,
     ResponsesTurn,
     Role,
     Turn,
@@ -278,3 +279,76 @@ def test_what_every_sse_reader_skips_says_nothing(
     turn: type[Turn], lines: list[tuple[str, str]]
 ) -> None:
     assert turn().place(StreamEvent(lines, None)) == "filler"
+
+
+def test_a_gemini_turn_goes_out_until_its_first_call() -> None:
+    roles = _roles(GoogleTurn(), "gemini.sse")
+
+    # a thought, then text in two chunks, then the calls
+    assert roles == ["release", "release", "release", "held", "held"]
+
+
+def _gemini(*parts: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    candidate = {"content": {"parts": list(parts), "role": "model"}, "index": 0}
+    return {
+        "candidates": [candidate | fields],
+        "usageMetadata": {"promptTokenCount": 3, "totalTokenCount": 3},
+        "modelVersion": "gemini-test",
+        "responseId": "r",
+    }
+
+
+@pytest.mark.parametrize(
+    ("chunk", "role"),
+    [
+        (_gemini({"text": "Hello"}), "release"),
+        (_gemini({"text": "Weighing it up.", "thought": True}), "release"),
+        (_gemini({"text": "", "thoughtSignature": "c2ln"}), "release"),
+        (_gemini({"functionCall": {"name": "f", "args": {}}}), "held"),
+        (_gemini({"text": "Hi"}, {"functionCall": {"name": "f", "args": {}}}), "held"),
+        (_gemini({"inlineData": {"mimeType": "image/png", "data": "AA=="}}), "held"),
+        (_gemini({"text": "Done."}, finishReason="STOP"), "held"),
+        (_gemini({"text": "Cited."}, citationMetadata={"citationSources": []}), "held"),
+        (_gemini({"text": "Second."}, index=1), "held"),
+        (_gemini({"text": 5}), "held"),
+        (
+            _gemini({"text": "Hi"}) | {"promptFeedback": {"blockReason": "OTHER"}},
+            "held",
+        ),
+        ({"candidates": [], "usageMetadata": {"promptTokenCount": 3}}, "held"),
+    ],
+    ids=[
+        "text",
+        "thought",
+        "signature",
+        "call",
+        "text and call",
+        "image",
+        "finished",
+        "citations",
+        "second candidate",
+        "text not a string",
+        "prompt feedback",
+        "no candidate",
+    ],
+)
+def test_only_gemini_text_and_thoughts_go_out_as_they_arrive(
+    chunk: dict[str, Any], role: str
+) -> None:
+    assert _place(GoogleTurn(), chunk) == role
+
+
+def test_a_gemini_reply_of_more_than_one_candidate_is_held() -> None:
+    chunk = _gemini({"text": "Hello"})
+    chunk["candidates"].append(chunk["candidates"][0] | {"index": 1})
+
+    assert _place(GoogleTurn(), chunk) == "held"
+
+
+def test_a_comment_holds_a_gemini_turn_and_a_blank_line_says_nothing() -> None:
+    # google-genai's SDKs read a comment as a chunk they can't parse
+    comment = StreamEvent([(": ping", "\n"), ("", "\n")], None)
+    blank = StreamEvent([("", "\n")], None)
+
+    assert GoogleTurn().place(blank) == "filler"
+    assert GoogleTurn().place(comment) == "held"

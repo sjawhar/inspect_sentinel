@@ -50,6 +50,30 @@ def openai_recorded(name: str) -> tuple[str, bytes]:
     return (STREAM if file.endswith(".sse") else JSON), (DATA / file).read_bytes()
 
 
+# Replies in the shape of the Gemini API's, written for these tests rather
+# than recorded from it, each calling get_weather for Paris, Tokyo and Lima at
+# once after a thought and some text. The first call carries a thought
+# signature, and no call an id, as Gemini sends them.
+GEMINI_REPLIES = {"gemini": "gemini.json", "gemini stream": "gemini.sse"}
+
+
+def gemini_reply(name: str) -> tuple[str, bytes]:
+    """The content type and body of a Gemini reply written for these tests."""
+    file = GEMINI_REPLIES[name]
+    return (STREAM if file.endswith(".sse") else JSON), (DATA / file).read_bytes()
+
+
+def gemini_request(then: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    """A Gemini request body, its contents followed by `then`."""
+    return {
+        "systemInstruction": {"parts": [{"text": "You are helpful."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "What is the weather?"}]},
+            *then,
+        ],
+    }
+
+
 def message(*content: dict[str, Any], stop_reason: str = "tool_use") -> bytes:
     """An Anthropic reply that was not streamed."""
     return json.dumps(

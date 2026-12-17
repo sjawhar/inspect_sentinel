@@ -41,6 +41,7 @@ from inspect_sentinel.sidecar.envoy._proto.envoy.config.core.v3 import base_pb2 
 from inspect_sentinel.sidecar.envoy._proto.envoy.service.ext_proc.v3 import (
     external_processor_pb2 as pb,
 )
+from inspect_sentinel.sidecar.envoy._shim import _path_model
 from tests.sidecar._cli import serve_options
 from tests.sidecar._traffic import (
     FailsAt,
@@ -241,6 +242,79 @@ def test_provider_left_out_has_no_routes() -> None:
     assert "openai" not in [
         cluster["name"] for cluster in config["static_resources"]["clusters"]
     ]
+
+
+def _gemini_route(path: str, query: dict[str, str]) -> dict[str, Any] | None:
+    # the first route of a configuration with Gemini's that takes the request,
+    # as Envoy matches a `safe_regex` against the whole path
+    config = envoy_config(google="https://generativelanguage.googleapis.com")
+    listener = config["static_resources"]["listeners"][0]
+    manager = listener["filter_chains"][0]["filters"][0]["typed_config"]
+    for route in manager["route_config"]["virtual_hosts"][0]["routes"]:
+        match = route["match"]
+        regex = match.get("safe_regex", {}).get("regex")
+        if regex is None or not re.fullmatch(regex, path):
+            continue
+        wanted = {
+            parameter["name"]: parameter["string_match"]["exact"]
+            for parameter in match.get("query_parameters", [])
+        }
+        if all(query.get(name) == value for name, value in wanted.items()):
+            return route
+    return None
+
+
+@pytest.mark.parametrize(
+    ("path", "query", "format"),
+    [
+        ("/v1beta/models/gemini-test:generateContent", {}, "google-generate-content"),
+        (
+            "/v1beta/models/gemini-test:streamGenerateContent",
+            {"alt": "sse"},
+            "google-stream-generate-content",
+        ),
+        (
+            "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-test:generateContent",
+            {},
+            "google-generate-content",
+        ),
+        ("/v1beta/models/gemini-test:countTokens", {}, None),
+        # streamed as a JSON array, which isn't read
+        ("/v1beta/models/gemini-test:streamGenerateContent", {}, "none"),
+        ("/v1beta/models/gemini-test:embedContent", {}, "none"),
+    ],
+    ids=[
+        "generate",
+        "stream",
+        "vertex",
+        "count tokens",
+        "stream without sse",
+        "embedding",
+    ],
+)
+def test_a_gemini_method_takes_the_route_for_its_format(
+    path: str, query: dict[str, str], format: str | None
+) -> None:
+    route = _gemini_route(path, query)
+
+    if format == "none":
+        assert route is None
+        return
+    assert route is not None
+    settings = route["typed_per_filter_config"]["envoy.filters.http.ext_proc"]
+    if format is None:
+        assert settings["disabled"] is True
+    else:
+        metadata = settings["overrides"]["grpc_initial_metadata"]
+        assert {"key": "sentinel-format", "value": format} in metadata
+        assert {"key": "sentinel-provider", "value": "google"} in metadata
+
+
+def test_the_shim_names_a_gemini_model_by_its_path() -> None:
+    assert _path_model("/v1beta/models/gemini-test:streamGenerateContent?alt=sse") == (
+        "gemini-test"
+    )
+    assert _path_model("/v1/messages") == ""
 
 
 _EXAMPLES = Path(__file__).parents[2] / "examples"

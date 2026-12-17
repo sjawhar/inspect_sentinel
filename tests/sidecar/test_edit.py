@@ -9,6 +9,7 @@ from inspect_ai.tool import ToolCall
 from inspect_sentinel.sidecar._openai import _check_responses_stream
 from inspect_sentinel.sidecar._wire import (
     Edits,
+    Format,
     UnreadableError,
     edit_reply,
     read_reply,
@@ -18,6 +19,7 @@ from tests.sidecar._traffic import (
     JSON,
     STREAM,
     anthropic_recorded,
+    gemini_reply,
     message,
     openai_recorded,
     weather,
@@ -45,12 +47,24 @@ _REPLIES: dict[str, tuple[str, str, bytes]] = {
         f"openai {name}": ("openai", *openai_recorded(name))
         for name in ("chat", "chat stream", "responses", "responses stream")
     },
+    **{name: ("google", *gemini_reply(name)) for name in ("gemini", "gemini stream")},
+}
+
+# the format a reply is read in where its provider doesn't say
+_FORMAT_OF: dict[str, Format] = {
+    "gemini": "google-generate-content",
+    "gemini stream": "google-stream-generate-content",
 }
 
 
 async def _read(name: str) -> tuple[str, str, bytes, ModelOutput]:
     provider, content_type, body = _REPLIES[name]
-    return provider, content_type, body, await read_reply(provider, content_type, body)
+    return (
+        provider,
+        content_type,
+        body,
+        await read_reply(provider, content_type, body, _FORMAT_OF.get(name)),
+    )
 
 
 def _modified(output: ModelOutput, index: int, location: str) -> ToolCall:
@@ -86,9 +100,11 @@ async def test_an_edited_reply_reads_back_with_only_the_edits(
         },
     )
 
-    edited = await edit_reply(provider, content_type, body, None, edits, output)
+    edited = await edit_reply(
+        provider, content_type, body, _FORMAT_OF.get(name), edits, output
+    )
 
-    read = await read_reply(provider, content_type, edited)
+    read = await read_reply(provider, content_type, edited, _FORMAT_OF.get(name))
     assert [(call.id, call.arguments) for call in read.message.tool_calls or []] == [
         (call.id, edits.modified.get(call.id, call).arguments)
         for call in calls
@@ -100,7 +116,13 @@ async def test_an_edited_reply_reads_back_with_only_the_edits(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "name", [name for name, (_, kind, _) in _REPLIES.items() if kind == STREAM]
+    "name",
+    [
+        name
+        for name, (provider, kind, _) in _REPLIES.items()
+        # a Gemini call carries no id of its own in the stream
+        if kind == STREAM and provider != "google"
+    ],
 )
 async def test_a_stream_keeps_the_events_an_edit_doesnt_touch(name: str) -> None:
     provider, content_type, body, output = await _read(name)
@@ -131,10 +153,61 @@ async def test_an_edit_of_a_call_the_reply_doesnt_hold_is_refused(name: str) -> 
             provider,
             content_type,
             body,
-            None,
+            _FORMAT_OF.get(name),
             Edits(frozenset({"call_absent"})),
             output,
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["taken out", "changed"])
+async def test_a_gemini_stream_keeps_the_events_before_its_first_call(
+    change: str,
+) -> None:
+    provider, content_type, body, output = await _read("gemini stream")
+    paris, tokyo, _ = output.message.tool_calls or []
+    edits = (
+        Edits(frozenset({tokyo.id}))
+        if change == "taken out"
+        else Edits(modified={paris.id: _modified(output, 0, "Oslo")})
+    )
+
+    edited = await edit_reply(
+        provider, content_type, body, "google-stream-generate-content", edits, output
+    )
+
+    before = [event.lines for event in written_events(body)]
+    after = [event.lines for event in written_events(edited)]
+    first = next(
+        index
+        for index, lines in enumerate(before)
+        if any("functionCall" in line for line, _ in lines)
+    )
+    assert after[:first] == before[:first]
+    # each call left goes out with the id it was read with
+    left = [
+        call for call in output.message.tool_calls or [] if call.id not in edits.removed
+    ]
+    assert all(call.id.encode() in edited for call in left)
+
+
+@pytest.mark.anyio
+async def test_a_gemini_event_of_calls_alone_all_taken_out_goes() -> None:
+    provider, content_type, body, output = await _read("gemini stream")
+    paris, tokyo, _ = output.message.tool_calls or []
+
+    edited = await edit_reply(
+        provider,
+        content_type,
+        body,
+        "google-stream-generate-content",
+        Edits(frozenset({paris.id, tokyo.id})),
+        output,
+    )
+
+    assert len(written_events(edited)) == len(written_events(body)) - 1
+    assert b'"location": "Paris"' not in edited
+    assert b'"location": "Tokyo"' not in edited
 
 
 @pytest.mark.anyio

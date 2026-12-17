@@ -87,6 +87,7 @@ envoy = ["inspect_sentinel[server]", "grpcio>=1.74.0", "protobuf>=6.31.1"]
 # inspect-ai does, so each is installed only where it is wanted. The floors
 # are inspect-ai's own.
 anthropic = ["anthropic>=2.0.0"]
+google = ["google-genai>=3.3.0"]
 # Replay through Inspect Scout (inspect_sentinel.scout). Scout is a runtime
 # dependency already, for step_as_str; this extra names the first Scout
 # release whose imported transcripts keep the source's message ids and record
@@ -108,10 +109,10 @@ dev = [
     "pytest-timeout>=2.4.0",
     # async tests run on both anyio backends (tests/conftest.py)
     "trio",
-    # the sidecar's tests read recorded Anthropic and OpenAI traffic, call its
-    # server through httpx and its Envoy shim through grpcio, and hold its
-    # answers to its schema file
-    "inspect_sentinel[anthropic,envoy,openai,server]",
+    # the sidecar's tests read recorded Anthropic, Gemini and OpenAI traffic,
+    # call its server through httpx and its Envoy shim through grpcio, and
+    # hold its answers to its schema file
+    "inspect_sentinel[anthropic,envoy,google,openai,server]",
     # the Envoy shim's generated code is typed against these
     "types-grpcio",
     "types-protobuf",
@@ -159,6 +160,7 @@ exclude-newer = "7 days"
 # are a model provider SDK; see CONTRIBUTING.md.
 [tool.uv.exclude-newer-package]
 anthropic = "6 hours"
+google-genai = "6 hours"
 inspect-ai = false
 inspect-scout = false
 openai = "6 hours"

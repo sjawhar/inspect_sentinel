@@ -8,10 +8,14 @@ from typing import Any, Literal
 
 import anthropic
 import anyio
+import httpx
 import httpx2
 import openai
 import pytest
 import trio
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+from google.genai.client import Client as GeminiClient
 
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
@@ -41,6 +45,8 @@ from tests.sidecar._traffic import (
     STREAM,
     anthropic_recorded,
     anthropic_stream,
+    gemini_reply,
+    gemini_request,
     holding,
     inspect_headers,
     message,
@@ -52,13 +58,16 @@ from tests.sidecar._traffic import (
     weather_rule,
 )
 
-_FORMATS = ["anthropic", "chat", "responses"]
+_FORMATS = ["anthropic", "chat", "responses", "gemini"]
+# the formats whose SDKs skip an SSE comment, which Google's don't
+_SKIPPING = ["anthropic", "chat", "responses"]
 
 
 _FORMAT_OF: dict[str, Format] = {
     "anthropic": "anthropic-messages",
     "chat": "openai-chat",
     "responses": "openai-responses",
+    "gemini": "google-stream-generate-content",
 }
 
 
@@ -71,6 +80,17 @@ def _exchange(name: str, *, inspect: bool) -> tuple[Request, Reply]:
             else request(stream=True)
         )
         provider, body = "anthropic", anthropic_recorded("parallel-tool-calls")
+    elif name == "gemini":
+        provider, (_, body) = "google", gemini_reply("gemini stream")
+        asked = Request(
+            id="x",
+            provider="google",
+            model="gemini-test",
+            user="user-1",
+            body=json.dumps(gemini_request()).encode(),
+            headers=inspect_headers() if inspect else {},
+            format=_FORMAT_OF[name],
+        )
     else:
         provider, (_, body) = "openai", openai_recorded(f"{name} stream")
         asked = Request(
@@ -262,7 +282,7 @@ async def test_a_turn_of_calls_alone_all_rejected_is_refused_with_its_status() -
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("name", ["anthropic", "responses"])
+@pytest.mark.parametrize("name", ["anthropic", "responses", "gemini"])
 async def test_a_turn_ended_after_content_went_out_raises_in_the_sdk(
     name: str,
 ) -> None:
@@ -300,6 +320,13 @@ async def test_a_turn_of_calls_alone_ended_is_refused_with_its_status() -> None:
 
 def _read_with_sdk(name: str, body: bytes) -> Any:
     # a client of the provider's SDK, reading the stream as it was sent
+    if name == "gemini":
+        with pytest.raises(genai_errors.APIError) as raised_by_gemini:
+            for _ in _gemini_client(body).models.generate_content_stream(
+                model="m", contents="hi"
+            ):
+                pass
+        return raised_by_gemini.value
     if name == "anthropic":
         transport = httpx2.MockTransport(
             lambda request: httpx2.Response(
@@ -336,6 +363,22 @@ def _read_with_sdk(name: str, body: bytes) -> Any:
             for _ in client_.responses.create(model="m", input="hi", stream=True):
                 pass
     return raised_.value
+
+
+def _gemini_client(body: bytes) -> Any:
+    # google-genai's client, answered with `body` as a stream, which it doesn't
+    # ask for again
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": STREAM}, content=body)
+
+    return GeminiClient(
+        api_key="x",
+        http_options=genai_types.HttpOptions(
+            base_url="http://gemini.test",
+            httpx_client=httpx.Client(transport=httpx.MockTransport(answer)),
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 @pytest.mark.anyio
@@ -857,7 +900,7 @@ def _events_read_with_sdk(name: str, body: bytes) -> list[Any]:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("name", _FORMATS)
+@pytest.mark.parametrize("name", _SKIPPING)
 async def test_a_client_waiting_on_a_judgment_is_kept_alive_with_what_its_sdk_skips(
     name: str,
 ) -> None:
@@ -875,6 +918,28 @@ async def test_a_client_waiting_on_a_judgment_is_kept_alive_with_what_its_sdk_sk
     assert _events_read_with_sdk(name, sent) == _events_read_with_sdk(
         name, sent.replace(KEEPALIVE, b"")
     )
+
+
+@pytest.mark.anyio
+async def test_a_gemini_client_waiting_on_a_judgment_is_sent_no_keepalive() -> None:
+    # google-genai's SDK reads an SSE comment as a chunk it can't parse
+    asked, reply = _exchange("gemini", inspect=False)
+    handler = await holding(
+        Handler(slowly(0.2, "proceed"), release="early", keepalive=0.02)
+    )
+    await handler.request(asked)
+
+    outputs = await _streamed(handler.reply_stream(_start(reply)), reply.body, 61)
+
+    assert Release(KEEPALIVE) not in outputs
+    assert isinstance(outputs[0], Release) and outputs[-1] == Finished()
+    assert _sent(outputs) == reply.body
+    chunks = list(
+        _gemini_client(reply.body).models.generate_content_stream(
+            model="m", contents="hi"
+        )
+    )
+    assert len(chunks) == 5
 
 
 @pytest.mark.anyio
@@ -1213,7 +1278,7 @@ _TEXT_EVENT = {
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("name", _FORMATS)
+@pytest.mark.parametrize("name", _SKIPPING)
 async def test_a_providers_comment_holds_nothing_back(name: str) -> None:
     # a provider may send comments of its own as keepalives, which say nothing
     asked, recorded = _exchange(name, inspect=False)
@@ -1252,6 +1317,25 @@ async def test_a_providers_comment_holds_nothing_back(name: str) -> None:
 
     assert first is not None and rest[-1] == Finished()
     assert _sent([first, *rest]) == body
+
+
+@pytest.mark.anyio
+async def test_a_comment_in_a_gemini_stream_holds_it_back_and_is_refused() -> None:
+    # google-genai's SDK can't read a comment, so nothing after it goes out
+    asked, recorded = _exchange("gemini", inspect=False)
+    events = recorded.body.split(b"\n\n")
+    events.insert(1, b": ping")
+    body = b"\n\n".join(events)
+    handler = await holding(Handler(slowly(0, "proceed"), release="early"))
+    await handler.request(asked)
+
+    outputs = await _streamed(handler.reply_stream(_start(recorded)), body, 61)
+
+    # the thought before the comment went out, and then the turn failed
+    assert isinstance(outputs[0], Release) and b'"thought": true' in outputs[0].data
+    assert b": ping" not in _sent(outputs)
+    assert isinstance(outputs[-1], ErrorEvent)
+    assert outputs[-1].not_judged == "unreadable"
 
 
 @pytest.mark.anyio

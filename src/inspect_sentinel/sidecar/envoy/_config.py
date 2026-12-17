@@ -32,22 +32,46 @@ REQUIRED_GROUPS = ("X25519MLKEM768", "MLKEM1024")
 MAX_CONNECTIONS = 16384
 """The most connections from clients Envoy keeps open at once."""
 
-# The routes that are judged: each is a path, the provider it goes to, and the
-# API its body is written in.
-_JUDGED: tuple[tuple[str, str, str], ...] = (
-    ("/v1/messages", "anthropic", "anthropic-messages"),
-    ("/v1/chat/completions", "openai", "openai-chat"),
-    ("/v1/responses", "openai", "openai-responses"),
+
+def _gemini(method: str) -> dict[str, Any]:
+    # A method of a Gemini model, on the Gemini API, as
+    # `/v1beta/models/{model}:generateContent`, or on Vertex AI, as
+    # `/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent`
+    return {
+        "safe_regex": {
+            "regex": "/v1(?:alpha|beta|beta1)?/"
+            "(?:projects/[^/]+/locations/[^/]+/publishers/google/)?"
+            f"(?:models|tunedModels)/[^/:]+:{method}"
+        }
+    }
+
+
+# The routes that are judged: each is how a request's path is matched, the
+# provider it goes to, and the API its body is written in. A path is matched
+# whatever its query string, but for Gemini's streamed method, which streams
+# its reply as server-sent events only when asked with `alt=sse`.
+_JUDGED: tuple[tuple[dict[str, Any], str, str], ...] = (
+    ({"path": "/v1/messages"}, "anthropic", "anthropic-messages"),
+    ({"path": "/v1/chat/completions"}, "openai", "openai-chat"),
+    ({"path": "/v1/responses"}, "openai", "openai-responses"),
     # OpenAI's native compaction: a Responses request, which sends the model
     # the tool results it holds, and a reply of its own kind
-    ("/v1/responses/compact", "openai", "openai-responses-compact"),
+    ({"path": "/v1/responses/compact"}, "openai", "openai-responses-compact"),
+    (_gemini("generateContent"), "google", "google-generate-content"),
+    (
+        _gemini("streamGenerateContent")
+        | {"query_parameters": [{"name": "alt", "string_match": {"exact": "sse"}}]},
+        "google",
+        "google-stream-generate-content",
+    ),
 )
 
 # Routes that go to a provider unjudged, because they don't call a model:
 # Inspect counts tokens there before compacting a conversation.
-_UNJUDGED: tuple[tuple[str, str], ...] = (
-    ("/v1/messages/count_tokens", "anthropic"),
-    ("/v1/responses/input_tokens", "openai"),
+_UNJUDGED: tuple[tuple[dict[str, Any], str], ...] = (
+    ({"path": "/v1/messages/count_tokens"}, "anthropic"),
+    ({"path": "/v1/responses/input_tokens"}, "openai"),
+    (_gemini("countTokens"), "google"),
 )
 
 _EXT_PROC = "envoy.filters.http.ext_proc"
@@ -63,6 +87,7 @@ def envoy_config(
     shim_port: int = 8902,
     anthropic: str | None = "https://api.anthropic.com",
     openai: str | None = "https://api.openai.com",
+    google: str | None = None,
     max_body_bytes: int = MAX_BODY_BYTES,
     message_timeout: float = MESSAGE_TIMEOUT,
     ca_file: str = CA_FILE,
@@ -78,7 +103,7 @@ def envoy_config(
 ) -> dict[str, Any]:
     """Envoy's configuration for a model proxy with the sidecar behind it.
 
-    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, as each provider's SDK writes them, with a client's base URL of Envoy (with `/v1` for OpenAI's). Anthropic's `/v1/messages/count_tokens` and OpenAI's `/v1/responses/input_tokens` go to the provider unjudged, as they don't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
+    Envoy listens on `port` and sends each model request on a route the shim judges through the `ext_proc` filter to the sidecar's Envoy shim, then on to the provider. The routes are Anthropic's `/v1/messages`, and OpenAI's `/v1/chat/completions`, `/v1/responses` and `/v1/responses/compact`, as each provider's SDK writes them, with a client's base URL of Envoy (with `/v1` for OpenAI's), and, where `google` is given, the `generateContent` and `streamGenerateContent` methods of a Gemini model on the Gemini API or Vertex AI, the second asked with `alt=sse`, as google-genai's SDKs ask. Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and a Gemini model's `countTokens` go to the provider unjudged, as they don't call a model, and `/sentinel/` goes to the sidecar's endpoint for evals. Every other path is answered with a 404.
 
     Each setting that is wrong for holding a reply by default is set:
 
@@ -109,6 +134,7 @@ def envoy_config(
         shim_port: The sidecar's port for the Envoy shim, its `--envoy-port`.
         anthropic: Anthropic's API, or None to leave its routes out. An `http` URL is reached without TLS, as for a stand-in provider.
         openai: OpenAI's API, or None to leave its routes out.
+        google: Google's API for Gemini, such as `https://generativelanguage.googleapis.com` or a Vertex AI region's `https://us-central1-aiplatform.googleapis.com`, or None, the default, to leave its routes out.
         max_body_bytes: The largest request Envoy holds while the shim judges it, the sidecar's `--max-body-bytes`.
         message_timeout: How long Envoy waits for the shim to judge a request, in seconds, at most an hour. A request that takes longer is answered with a 504, and the sentinel still decides.
         ca_file: The certificates Envoy trusts a provider's to be signed by, in Envoy's file system. Envoy's image keeps the system's at the default.
@@ -147,7 +173,11 @@ def envoy_config(
         )
     providers = {
         name: _Provider(name, url)
-        for name, url in (("anthropic", anthropic), ("openai", openai))
+        for name, url in (
+            ("anthropic", anthropic),
+            ("openai", openai),
+            ("google", google),
+        )
         if url is not None
     }
     if (
@@ -171,11 +201,11 @@ def envoy_config(
         else None
     )
     routes: list[dict[str, Any]] = []
-    for path, provider, format in _JUDGED:
+    for match, provider, format in _JUDGED:
         if provider in providers:
             routes.append(
                 _to_provider(
-                    path,
+                    match,
                     providers[provider],
                     {
                         "overrides": {
@@ -187,11 +217,11 @@ def envoy_config(
                     },
                 )
             )
-    for path, provider in _UNJUDGED:
+    for match, provider in _UNJUDGED:
         if provider in providers:
             # more specific than a judged route it starts with, so first
             routes.insert(
-                0, _to_provider(path, providers[provider], {"disabled": True})
+                0, _to_provider(match, providers[provider], {"disabled": True})
             )
     if eval_endpoint:
         routes.append(
@@ -509,11 +539,10 @@ def _listener_tls(
 
 
 def _to_provider(
-    path: str, provider: _Provider, ext_proc: dict[str, Any]
+    match: dict[str, Any], provider: _Provider, ext_proc: dict[str, Any]
 ) -> dict[str, Any]:
     return {
-        # an exact path, which a query string doesn't change
-        "match": {"path": path},
+        "match": match,
         "route": {
             "cluster": provider.name,
             "host_rewrite_literal": provider.host,

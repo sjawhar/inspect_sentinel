@@ -10,12 +10,19 @@ from inspect_ai.model import (
 )
 
 from inspect_sentinel.sidecar import UnreadableError, read_reply, read_request
-from inspect_sentinel.sidecar._wire import check_internal_kept, stream_events
+from inspect_sentinel.sidecar._wire import (
+    Format,
+    check_internal_kept,
+    request_stream,
+    stream_events,
+)
 from tests.sidecar._traffic import (
     JSON,
     OPENAI_RECORDED,
     STREAM,
     anthropic_recorded,
+    gemini_reply,
+    gemini_request,
     message,
     openai_recorded,
     openai_request,
@@ -104,6 +111,41 @@ async def test_provider_with_no_reader() -> None:
         await read_request("somebody", b"{}")
     with pytest.raises(UnreadableError, match="no reader for provider 'somebody'"):
         await read_reply("somebody", STREAM, b"")
+
+
+@pytest.mark.anyio
+async def test_gemini_is_read_only_as_the_format_the_proxy_names() -> None:
+    # a Gemini body says nothing of its method, which says whether its reply
+    # is a stream
+    body = json.dumps(gemini_request()).encode()
+
+    with pytest.raises(UnreadableError, match="in the format the proxy names"):
+        await read_request("google", body)
+    messages = await read_request("vertex", body, "google-generate-content")
+    output = await read_reply(
+        "vertex", *gemini_reply("gemini stream"), "google-stream-generate-content"
+    )
+
+    assert [message.role for message in messages] == ["system", "user"]
+    assert len(output.message.tool_calls or []) == 3
+
+
+@pytest.mark.parametrize(
+    ("format", "body", "stream"),
+    [
+        ("google-stream-generate-content", {}, True),
+        ("google-generate-content", {}, False),
+        # a Gemini body's own `stream` is no field of the API, and names nothing
+        ("google-generate-content", {"stream": True}, False),
+        (None, {"stream": True}, True),
+        (None, {}, False),
+        (None, {"stream": 1}, None),
+    ],
+)
+def test_a_request_asks_for_a_stream_by_its_body_or_by_its_gemini_method(
+    format: Format | None, body: dict[str, object], stream: bool | None
+) -> None:
+    assert request_stream(json.dumps(body).encode(), format) is stream
 
 
 @pytest.mark.anyio

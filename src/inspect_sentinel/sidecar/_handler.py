@@ -2602,10 +2602,11 @@ class Handler:
             await read_opening(request.provider, request.body, request.format)
         )
         # The client reads its reply in the mode its own request asked for, so
-        # the mode is read from the body as the client sent it, whatever the
-        # sidecar sends on in its place. A `stream` that names no mode is
-        # refused below, once the run is known not to have ended.
-        stream = request_stream(request.body)
+        # the mode is read from the body as the client sent it, or from the
+        # method a Gemini request was sent to, whatever the sidecar sends on
+        # in its place. A `stream` that names no mode is refused below, once
+        # the run is known not to have ended.
+        stream = request_stream(request.body, request.format)
         # an Inspect eval names the run: its sample, across retries
         named = sample is not None
         # For a request no eval names, a header may name the run, such as an

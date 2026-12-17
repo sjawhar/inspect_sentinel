@@ -899,11 +899,16 @@ def test_request_is_refused_when_the_shim_cant_be_reached() -> None:
     assert alone.provider.received == []
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"google": "https://generativelanguage.googleapis.com"}],
+    ids=["default", "with Gemini"],
+)
 def test_configuration_for_the_real_providers_is_one_envoy_takes(
-    tmp_path: Path,
+    tmp_path: Path, settings: dict[str, Any]
 ) -> None:
     config = tmp_path / "envoy.yaml"
-    config.write_text(envoy_yaml())
+    config.write_text(envoy_yaml(**settings))
     tmp_path.chmod(0o755)
     config.chmod(0o644)
 
