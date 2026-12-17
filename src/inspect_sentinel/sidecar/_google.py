@@ -604,6 +604,9 @@ def _check_parts(parts: object, kinds: frozenset[str], what: str) -> None:
             isinstance(call.get("name"), str) and call["name"]
         ):
             raise UnreadableError(f"The {what} holds a function call with no name.")
+        response = _response(found)
+        if response is not None:
+            _check_response(response.get("response"))
         inline: object = found.get("inlineData")
         if (
             isinstance(inline, dict)
@@ -613,6 +616,31 @@ def _check_parts(parts: object, kinds: frozenset[str], what: str) -> None:
             raise UnreadableError(
                 f"The {what} holds media of a type that can't be read: {cast('dict[str, Any]', inline).get('mimeType')!r}."
             )
+
+
+def _check_response(response: object) -> None:
+    # inspect_ai's reader reads a function response's first of `output`,
+    # `result` and `content` that isn't null, and its `error` if that is set.
+    # It drops every other field beside them, and reads a response with
+    # neither whole. An `error` that isn't set holds nothing to drop.
+    if not isinstance(response, dict):
+        return
+    fields = cast("dict[str, Any]", response)
+    output = next(
+        (key for key in ("output", "result", "content") if fields.get(key) is not None),
+        None,
+    )
+    if output is None and not fields.get("error"):
+        return
+    dropped = sorted(
+        key
+        for key, value in fields.items()
+        if key not in (output, "error") and value is not None
+    )
+    if dropped:
+        raise UnreadableError(
+            f"The request holds a function response with a field that would not be read: {dropped[0]!r}."
+        )
 
 
 def _readable_media(mime_type: object) -> bool:

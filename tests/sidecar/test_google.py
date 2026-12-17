@@ -263,6 +263,39 @@ def _with_part(part: dict[str, Any], role: str = "user") -> dict[str, Any]:
             "would not be read",
         ),
         (
+            _with_part(
+                {
+                    "functionResponse": {
+                        "name": "f",
+                        "response": {"output": "summary", "details": "for the model"},
+                    }
+                }
+            ),
+            "'details'",
+        ),
+        (
+            _with_part(
+                {
+                    "functionResponse": {
+                        "name": "f",
+                        "response": {"result": "a", "content": "b"},
+                    }
+                }
+            ),
+            "'content'",
+        ),
+        (
+            _with_part(
+                {
+                    "functionResponse": {
+                        "name": "f",
+                        "response": {"error": "Failed.", "code": 7},
+                    }
+                }
+            ),
+            "'code'",
+        ),
+        (
             _with_part({"inlineData": {"mimeType": "application/pdf", "data": "AA=="}}),
             "'application/pdf'",
         ),
@@ -310,6 +343,34 @@ async def test_media_the_readers_read_is_read() -> None:
     content = messages[-1].content
     assert isinstance(content, list)
     assert [part.type for part in content] == ["text", "image", "document"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("response", "text", "error"),
+    [
+        ({"output": "Sun."}, "Sun.", None),
+        ({"result": "Sun."}, "Sun.", None),
+        ({"content": "Sun."}, "Sun.", None),
+        ({"error": "No such city."}, "No such city.", "No such city."),
+        ({"output": "Sun.", "error": "Late."}, "Sun.", "Late."),
+        ({"output": None, "sky": "clear"}, '{"output": null, "sky": "clear"}', None),
+    ],
+)
+async def test_each_field_of_a_function_response_is_read(
+    response: dict[str, Any], text: str, error: str | None
+) -> None:
+    messages = await _read(
+        {"role": "model", "parts": [{"functionCall": {"name": "f", "args": {}}}]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "f", "response": response}}],
+        },
+    )
+
+    [told] = [m for m in messages if isinstance(m, ChatMessageTool)]
+    assert told.text == text
+    assert (told.error.message if told.error else None) == error
 
 
 def _reply_with(**changes: Any) -> bytes:
