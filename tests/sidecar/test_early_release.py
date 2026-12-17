@@ -943,6 +943,27 @@ async def test_a_gemini_client_waiting_on_a_judgment_is_sent_no_keepalive() -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("format", [None, "openai-chat"], ids=["none", "another"])
+async def test_a_stream_is_released_as_the_format_its_request_named(
+    format: Format | None,
+) -> None:
+    asked, reply = _exchange("gemini", inspect=False)
+    handler = await holding(
+        Handler(slowly(0.2, "proceed"), release="early", keepalive=0.02)
+    )
+    await handler.request(asked)
+
+    start = replace(_start(reply), format=format)
+    outputs = await _streamed(handler.reply_stream(start), reply.body, 61)
+
+    assert Release(KEEPALIVE) not in outputs
+    # the turn's text went out before it was judged, as a Gemini stream's does
+    assert len([o for o in outputs if isinstance(o, Release)]) > 1
+    assert outputs[-1] == Finished()
+    assert _sent(outputs) == reply.body
+
+
+@pytest.mark.anyio
 async def test_a_turn_refused_after_a_keepalive_went_out_is_an_error_event() -> None:
     asked, reply = _exchange("chat", inspect=False)
     handler = await holding(

@@ -106,7 +106,7 @@ class ReplyStream:
 
     Feeding waits only for output that can drain: while more than `max_pending_bytes` of a reply that goes out as it arrives is waiting for the proxy to collect it. It never waits on what is held back to judge, which can only go out once more has been fed. Once the output has ended, bytes still fed are dropped.
 
-    Under early release, only a stream whose request is held and asked for a stream is released as it arrives: any other is held whole, with no keepalives, and judged at its end. A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status, and so does a Gemini stream, whose client's SDK fails on a keepalive.
+    Under early release, only a stream whose request is held and asked for a stream is released as it arrives: any other is held whole, with no keepalives, and judged at its end. A stream released early is read as the format its request named, as `Handler.reply` reads a reply, before its own. A reply released early that has sent nothing for `keepalive` seconds sends a keepalive, `KEEPALIVE`, as a `Release`, which sends the status: a turn refused after it is refused with an `ErrorEvent`. A reply held whole sends none, so that a refusal keeps its status, and so does a Gemini stream, whose client's SDK fails on a keepalive.
 
     If the proxy stops before the end, it calls `abort`. A judgment already running goes on to the end, and its decision is kept for the run. A reply that ended before it was judged is recorded as cut off.
 
@@ -156,9 +156,7 @@ class ReplyStream:
         # whether the handler was told that part of the reply has gone out
         self._told = False
         self._events = _Released(start)
-        self._keepalive = (
-            keepalive if self._early and start.format not in GOOGLE_FORMATS else None
-        )
+        self._keepalive = keepalive if self._early else None
         # one output at a time, so that whether anything has gone out, which
         # a refusal is written by, is never changed by a keepalive meanwhile
         self._sending = anyio.Lock()
@@ -250,7 +248,19 @@ class ReplyStream:
         # Each is held whole, and refused as unreadable when it is judged.
         if not self._early:
             return
-        if not await self._handler.asked_for_stream(self._start.id):
+        # The stream is read as the API its request was said to be written
+        # in, as `Handler.reply` reads a reply, whatever the reply's own
+        # format says. That decides how its events are read and an error is
+        # written, and whether a keepalive may go out: google-genai's SDKs
+        # can't read one.
+        asked = await self._handler.asked_format(self._start.id)
+        format = asked if asked is not None else self._start.format
+        self._events.format = format
+        if format in GOOGLE_FORMATS:
+            self._keepalive = None
+        if format == "openai-responses-compact" or not (
+            await self._handler.asked_for_stream(self._start.id)
+        ):
             self._early = False
             self._keepalive = None
             # a feed that waits for output to drain has none to wait for now

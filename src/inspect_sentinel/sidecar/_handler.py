@@ -1688,6 +1688,14 @@ class Handler:
         held = await self._awaiting_reply(id)
         return held is not None and held.stream
 
+    async def asked_format(self, id: str) -> Format | None:
+        """The API that the proxy said a request held for an exchange's reply is written in, by the proxy's id for the exchange. Its reply is read as that API, whatever the reply's own `format` says.
+
+        None when the proxy named no API for the request, and when this handler was never shown a request for the id or no longer keeps it.
+        """
+        held = await self._awaiting_reply(id)
+        return held.asked if held is not None else None
+
     async def _awaiting_reply(self, id: str) -> Held | None:
         # the request an exchange's reply answers, which stays kept
         held = await self._state.peek_held(id)
