@@ -36,6 +36,9 @@ STREAM_EXPIRY = 120.0
 PENDING_BYTES = 1024 * 1024
 """How much output may wait for a proxy hook to collect it before the stream holds back, and with it the hook's `reply_chunk`."""
 
+RELEASE_BYTES = 1024 * 1024
+"""The most bytes of the reply that one `release` output carries. A longer release, such as a whole reply held until it was judged, goes out as several, in order, so that no answer of `next_release` holds more than this beside what waited before it."""
+
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
 _FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens."
 REPLY_HEADERS = "The reply's headers as the provider sent them, without credentials. A proxy hook that has them sends them, for a provider's error too. The sentinel server keeps them with the reply it holds for a model call paused for a person, so that the eval can read that reply as the provider's own. It also keeps them with a provider's error, where they say whether the call may be retried."
@@ -99,7 +102,7 @@ class TakenResult(BaseModel):
 
 
 class ReleaseOutput(BaseModel):
-    """Send these bytes to the caller, after what was sent before."""
+    """Send these bytes to the caller, after what was sent before. One output carries at most 1 MiB: a longer release comes as several, in order."""
 
     kind: Literal["release"] = "release"
     data: str = Field(description="The bytes, as base64.")
@@ -339,13 +342,13 @@ class ReplyStreams:
         # of it than is allowed to wait, so that a slow hook holds the stream
         try:
             async for output in open.stream:
-                while open.pending >= self._max_pending_bytes and not open.done:
-                    open.collected = anyio.Event()
-                    await open.collected.wait()
-                kept = _output(output)
-                open.outputs.append(kept)
-                open.pending += _size(kept)
-                open.changed.set()
+                for kept in _outputs(output):
+                    while open.pending >= self._max_pending_bytes and not open.done:
+                        open.collected = anyio.Event()
+                        await open.collected.wait()
+                    open.outputs.append(kept)
+                    open.pending += _size(kept)
+                    open.changed.set()
         except Exception as ex:
             open.error = self._not_judged(ex, open.begun.id)
         finally:
@@ -363,18 +366,28 @@ class ReplyStreams:
                     await self.abort(StreamParams(id=id))
 
 
-def _output(output: Output) -> StreamOutput:
+def _outputs(output: Output) -> list[StreamOutput]:
     if isinstance(output, Release):
-        return ReleaseOutput(data=base64.b64encode(output.data).decode("ascii"))
+        # an empty release stays one output, as the stream gave it
+        return [
+            ReleaseOutput(
+                data=base64.b64encode(output.data[at : at + RELEASE_BYTES]).decode(
+                    "ascii"
+                )
+            )
+            for at in range(0, max(len(output.data), 1), RELEASE_BYTES)
+        ]
     if isinstance(output, ErrorEvent):
-        return ErrorEventOutput(
-            data=base64.b64encode(output.data).decode("ascii"),
-            not_judged=output.not_judged,
-        )
+        return [
+            ErrorEventOutput(
+                data=base64.b64encode(output.data).decode("ascii"),
+                not_judged=output.not_judged,
+            )
+        ]
     if isinstance(output, Finished):
-        return FinishedOutput()
+        return [FinishedOutput()]
     assert isinstance(output, Refuse)
-    return RefuseOutput(status=output.status, message=output.message)
+    return [RefuseOutput(status=output.status, message=output.message)]
 
 
 def _size(output: StreamOutput) -> int:

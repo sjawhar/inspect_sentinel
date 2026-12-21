@@ -518,7 +518,7 @@
       "type": "object"
     },
     "ReleaseOutput": {
-      "description": "Send these bytes to the caller, after what was sent before.",
+      "description": "Send these bytes to the caller, after what was sent before. One output carries at most 1 MiB: a longer release comes as several, in order.",
       "properties": {
         "kind": {
           "const": "release",

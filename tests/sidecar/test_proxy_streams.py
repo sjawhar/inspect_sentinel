@@ -21,6 +21,7 @@ from inspect_sentinel.sidecar._json_rpc import (
     UNREADABLE,
 )
 from inspect_sentinel.sidecar._proxy_endpoint import PATH, proxy_app
+from inspect_sentinel.sidecar._proxy_streams import PENDING_BYTES, RELEASE_BYTES
 from inspect_sentinel.sidecar._reply_stream import KEEPALIVE
 from tests.sidecar._traffic import (
     JSON,
@@ -28,6 +29,7 @@ from tests.sidecar._traffic import (
     RecordingHandler,
     anthropic_recorded,
     holding,
+    message,
     reply,
     request,
     weather_rule,
@@ -332,6 +334,61 @@ async def test_a_proxy_hook_that_doesnt_collect_holds_back_its_chunks() -> None:
                 outputs += await _collect(client)
 
     assert _sent(outputs) == error * 20
+
+
+_LONG = "x" * (5 * RELEASE_BYTES // 2)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, message({"type": "text", "text": _LONG}, stop_reason="end_turn")),
+        (500, json.dumps({"type": "error", "error": {"message": _LONG}}).encode()),
+    ],
+)
+async def test_a_release_longer_than_its_bound_goes_out_in_outputs_within_it(
+    status: int, body: bytes
+) -> None:
+    handler = Handler(weather_rule())
+    await handler.request(request())
+    answers: list[list[dict[str, Any]]] = []
+
+    with anyio.fail_after(10):
+        async with _serving(handler) as client:
+            await _call(
+                client, "begin_reply", **_begun(status=status, content_type=JSON)
+            )
+            async with anyio.create_task_group() as group:
+
+                async def collect() -> None:
+                    # as `_collect` polls, keeping each answer apart
+                    outputs: list[dict[str, Any]] = []
+                    while not outputs or outputs[-1]["kind"] not in (
+                        "finished",
+                        "refuse",
+                        "error_event",
+                    ):
+                        answered = await _call(
+                            client, "next_release", id="x", after=len(outputs)
+                        )
+                        answers.append(answered["result"]["outputs"])
+                        outputs += answers[-1]
+
+                group.start_soon(collect)
+                # one chunk, so that the release is the whole reply: judged
+                # whole when it succeeded, passed on as it came when it failed
+                await _feed(client, body, size=len(body))
+
+    outputs = [output for answer in answers for output in answer]
+    released = [base64.b64decode(o["data"]) for o in outputs if o["kind"] == "release"]
+    assert outputs[-1] == {"kind": "finished"}
+    assert b"".join(released) == body
+    assert max(len(data) for data in released) == RELEASE_BYTES
+    # an answer holds what waited, under the bound, and one output more
+    assert max(sum(len(o.get("data", "")) for o in a) for a in answers) < (
+        PENDING_BYTES + len(_b64(bytes(RELEASE_BYTES)))
+    )
 
 
 async def _latest(handler: Handler) -> tuple[str, str | None]:
