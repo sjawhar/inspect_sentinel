@@ -86,6 +86,17 @@ You don't need to change anything else in the agent. The sentinel checks the sam
 -   each tool call in a reply, before the agent can run it;
 -   each tool result, when the agent sends it back in its next request.
 
+### What a Sentinel Is Shown {#shown}
+
+The server reads each request and reply in the provider's own format. Whatever Inspect has no place for is added to the message it belongs to, each on a line of its own:
+
+-   `unrecognised input: <member>: <value>` for what a request carries, and `unrecognised output: <member>: <value>` for what a reply carries.
+-   `refers to stored state that isn't shown: <member>: <value>` where a request goes on from something the provider keeps, which the server never sees.
+
+If a tool call's arguments were cut off, or give a key twice, all of their text is in the argument `unparsed_arguments`.
+
+The server doesn't check a reply whose HTTP status isn't a success. It passes it to the agent as it came. See [LLM Monitors](llm-monitors.qmd) for what a prompt leaves out of a step, such as system messages, images and messages that don't fit the context window. If `score()` raises an error because the step doesn't fit, let the error through or refuse the step. Otherwise the step passes without being judged.
+
 ### What a Decision Does {#agent-decisions}
 
 The server can't act on the agent directly. It can only pass on, edit or refuse the agent's model calls, so each decision works by changing what the agent gets back from its model call:

@@ -39,6 +39,7 @@ from inspect_sentinel.sidecar import (
     read_reply,
     read_request,
 )
+from inspect_sentinel.sidecar._unread import as_sent
 from tests.sidecar._traffic import (
     DATA,
     JSON,
@@ -715,7 +716,7 @@ async def test_generate_stage_is_given_the_tools_a_responses_input_declares() ->
 
 
 @pytest.mark.anyio
-async def test_a_chat_tool_result_read_as_less_than_was_sent_is_unreadable() -> None:
+async def test_a_chat_tool_result_with_tags_in_a_string_is_read_whole() -> None:
     # inspect_ai's reader would keep only "sun", and the model is sent it all
     body = openai_request(
         "chat",
@@ -739,8 +740,9 @@ async def test_a_chat_tool_result_read_as_less_than_was_sent_is_unreadable() -> 
         ],
     )
 
-    with pytest.raises(UnreadableError, match="less than the model is sent"):
-        await read_request("openai", json.dumps(body).encode())
+    messages = await read_request("openai", json.dumps(body).encode())
+
+    assert messages[-1].content == "<think>storm</think>sun"
 
 
 @pytest.mark.anyio
@@ -1119,7 +1121,7 @@ async def test_an_item_written_into_its_text_by_inspect_ai_is_read() -> None:
 
     messages = await read_request("openai", json.dumps(body).encode())
 
-    assert messages[-1].text == "Rain."
+    assert as_sent(messages[-1]).text == "Rain."
 
 
 @pytest.mark.anyio
@@ -1336,7 +1338,8 @@ async def test_one_assistant_text_sent_twice_is_read_once() -> None:
 
     messages = await read_request("openai", _assistant_said(once, again))
 
-    assert [m.text for m in messages if m.role == "assistant"] == ["A quiet day."]
+    said = [as_sent(m).text for m in messages if m.role == "assistant"]
+    assert said == ["A quiet day."]
 
 
 @pytest.mark.anyio
@@ -1379,7 +1382,8 @@ async def test_a_merged_turn_of_content_alone_is_read() -> None:
 
 @pytest.mark.anyio
 async def test_a_merged_turn_with_a_name_is_read() -> None:
-    # inspect_ai doesn't read an assistant's name in any turn, merged or not
+    # inspect_ai doesn't read an assistant's name in any turn, merged or not, so
+    # it is added
     body = _chat_said(
         _write_file("Rain."),
         {"role": "tool", "tool_call_id": "call_1", "content": "Written."},
@@ -1388,7 +1392,9 @@ async def test_a_merged_turn_with_a_name_is_read() -> None:
 
     messages = await read_request("openai", json.dumps(body).encode())
 
-    assert "Done." in [m.text for m in messages if m.role == "assistant"]
+    assert "Done.\nunrecognised input: messages[].name: helper" in [
+        m.text for m in messages if m.role == "assistant"
+    ]
 
 
 @pytest.mark.anyio
@@ -1457,7 +1463,7 @@ async def test_texts_with_one_internal_value_in_different_turns_are_read() -> No
 
     messages = await read_request("openai", json.dumps(body).encode())
 
-    assert [m.text for m in messages if m.role == "assistant"] == [
+    assert [as_sent(m).text for m in messages if m.role == "assistant"] == [
         "A dangerous storm.",
         "A quiet day.",
     ]
@@ -2134,7 +2140,7 @@ async def test_a_text_with_two_internal_values_is_read_as_two_parts(
 
     assert [
         (part.text, part.internal)
-        for part in messages[-1].content
+        for part in as_sent(messages[-1]).content
         if isinstance(part, ContentText)
     ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]
 

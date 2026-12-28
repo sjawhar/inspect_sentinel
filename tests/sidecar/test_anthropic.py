@@ -14,6 +14,7 @@ from inspect_ai.model import (
 )
 
 from inspect_sentinel.sidecar import UnreadableError, read_reply, read_request
+from inspect_sentinel.sidecar._unread import as_sent
 from tests.sidecar._traffic import JSON, STREAM, anthropic_recorded, message, weather
 
 
@@ -779,6 +780,8 @@ async def test_a_text_with_two_internal_values_is_read_as_two_parts() -> None:
 
     assert [
         (part.text, part.internal)
-        for part in messages[-1].content
+        for part in as_sent(messages[-1]).content
         if isinstance(part, ContentText)
     ] == [("Rain.", {"id": 1}), ("Hail.", {"id": 2})]
+    # a judge model is shown neither value, so the text is added as it was sent
+    assert json.dumps(two) in messages[-1].text

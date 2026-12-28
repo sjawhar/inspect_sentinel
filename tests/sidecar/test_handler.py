@@ -9,7 +9,7 @@ from typing import Any, cast
 import anyio
 import anyio.lowlevel
 import pytest
-from inspect_ai.model import ContentData
+from inspect_ai.model import ContentData, ContentText
 from inspect_ai.util import StoreModel
 
 from inspect_sentinel._context import Context
@@ -34,6 +34,7 @@ from inspect_sentinel.sidecar import (
 )
 from inspect_sentinel.sidecar._json import ARGUMENTS_DEPTH, MAX_DEPTH
 from inspect_sentinel.sidecar._record_log import StdoutRecordLog
+from inspect_sentinel.sidecar._unread import AddedText
 from tests.sidecar._traffic import (
     JSON,
     STREAM,
@@ -2791,13 +2792,15 @@ async def test_a_turn_that_asked_the_advisor_is_judged_and_replayed(
 
     answer = await handler.reply(reply(body, id="a", content_type=content_type))
 
-    # the protocol is offered the advisor, and shown its blocks as data, never
-    # as text
+    # the protocol is offered the advisor, and shown its blocks as data, with
+    # what a judge model isn't shown of them added, and never as the model's text
     assert first == Pass()
     [step] = seen
     assert [tool.name for tool in step.tools or []] == ["advisor"]
     assert step.assistant_message is not None
-    assert step.assistant_message.text == ""
+    texts = [p for p in step.assistant_message.content if isinstance(p, ContentText)]
+    assert all(isinstance(part, AddedText) for part in texts)
+    assert advice.get("text", "") in step.assistant_message.text
     shown = [
         cast("dict[str, Any]", content.data["advisor_metadata"])["block"]
         for content in step.assistant_message.content

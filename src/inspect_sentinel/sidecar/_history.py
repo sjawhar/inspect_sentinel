@@ -14,6 +14,7 @@ from inspect_ai.model import ChatMessage
 
 from ._json import read_json
 from ._state import Conversation, Sent
+from ._unread import beside, of_conversation
 
 # Not sent to the model: the id, source and metadata, and the model an
 # assistant message names, which a reader fills from the request it reads, so
@@ -133,23 +134,44 @@ def _reply_ids(conversation: Conversation) -> dict[str, str | None]:
 
 
 def _keys(input: Sequence[ChatMessage], body: bytes) -> list[str]:
+    # The newest message holds what the request carries beside its conversation,
+    # which a later request gives with its own newest message. So it is kept
+    # apart in the message's key: the message is known without it.
     carried = _strings(body)
-    return [_digest(_key(message, carried)) for message in input]
+    return [
+        _digest(_key(of_conversation(message), carried))
+        + (f"{_BESIDE}{_digest(more)}" if (more := beside(message)) else "")
+        for message in input
+    ]
+
+
+_BESIDE = "+"
+
+
+def _said(key: str) -> str:
+    # the key without what the message's request carried beside the conversation
+    return key.partition(_BESIDE)[0]
 
 
 def _matched(requests: Sequence[Sent], keys: Sequence[str]) -> dict[int, str | None]:
     # The positions of the request that the one of `requests` it continues
     # held, each with the id the message had there.
-    begins = [_begun(earlier.keys, keys) for earlier in requests]
+    said = [_said(key) for key in keys]
+    were = [[_said(key) for key in earlier.keys] for earlier in requests]
+    begins = [_begun(was, said) for was in were]
     longest = max(begins, default=0)
     matched: dict[int, str | None] = {}
-    for earlier, begun in zip(requests, begins, strict=True):
+    for earlier, was, begun in zip(requests, were, begins, strict=True):
         if begun != longest:
             continue
-        shared = _shared(earlier.keys, keys, begun)
+        shared = _shared(was, said, begun)
         # the latest of those alike, as they come latest last
         if len(shared) >= len(matched):
-            matched = {now: earlier.ids[was] for now, was in shared.items()}
+            matched = {now: earlier.ids[then] for now, then in shared.items()}
+    for position, key in enumerate(keys):
+        # new, where what is given with it wasn't given with it before
+        if key != said[position] and not any(key in e.keys for e in requests):
+            matched.pop(position, None)
     return matched
 
 
@@ -298,7 +320,9 @@ def record_sent_to(conversation: Conversation, model: str, keys: Sequence[str]) 
         keys: The request's messages, by `sent_keys`.
     """
     held = conversation.sent_to.setdefault(model, Counter())
-    for key, copies in Counter(keys).items():
+    said = [_said(key) for key in keys]
+    given = [key for key in keys if key != _said(key)]
+    for key, copies in Counter([*said, *given]).items():
         held[key] = max(held[key], copies)
 
 
@@ -317,8 +341,9 @@ def not_sent_before(
     left = Counter(sent)
     new: list[tuple[int, ChatMessage]] = []
     for position, (message, key) in enumerate(zip(input, keys, strict=True), 1):
-        if left[key] > 0:
-            left[key] -= 1
+        said = _said(key)
+        if left[said] > 0 and (key == said or left[key] > 0):
+            left[said] -= 1
         else:
             new.append((position, message))
     return new

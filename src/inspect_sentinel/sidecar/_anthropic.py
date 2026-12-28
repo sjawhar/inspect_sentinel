@@ -9,14 +9,25 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ContentData,
+    ContentReasoning,
     ModelOutput,
     messages_from_anthropic,
     model_output_from_anthropic,
 )
 
+from ._carried import ANTHROPIC_REPLY, anthropic_stream, reply
 from ._exchange import is_event_stream
-from ._inspect_ai import anthropic_message
-from ._json import ARGUMENTS_DEPTH, deeper_than
+from ._inspect_ai import anthropic_fallback, anthropic_message
+from ._json import ARGUMENTS_DEPTH, deeper_than, loosely_read, read_json
+from ._unread import (
+    UNPARSED,
+    AddedReasoning,
+    AddedText,
+    adding,
+    with_message,
+    with_unread,
+)
 from ._wire import (
     Edits,
     Spliced,
@@ -74,20 +85,90 @@ _DELTAS = frozenset(
 
 async def read_reply(content_type: str, body: bytes) -> ModelOutput:
     if is_event_stream(content_type):
-        message = _stream(body)
+        events = list(sdk_events(body, "anthropic"))
+        message = _stream(events)
+        carried = anthropic_stream(events)
     else:
-        message = _message(json_object(body, "reply"))
+        whole = json_object(body, "reply")
+        message = _message(whole)
+        carried = reply(whole)
     _check_blocks(getattr(message, "content", None), "reply")
     blocks = cast("list[object]", getattr(message, "content", None) or [])
     texts = [getattr(block, "text", None) for block in blocks]
     try:
         # an object, not a dict, so that the converter doesn't validate it again
         output = await model_output_from_anthropic(cast(Any, message))
+        output = await _with_declined(output, message, blocks)
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
         raise UnreadableError("The reply holds content that can't be read.") from ex
     check_internal_kept(texts, [output.message] if output.choices else [], "reply")
-    return output
+    return with_unread(adding(output, _unanswered(blocks)), carried, ANTHROPIC_REPLY)
+
+
+_DROPPED = frozenset({"thinking", "redacted_thinking", "tool_use"})
+"""The blocks inspect_ai's converter drops where a `fallback` block comes after them."""
+
+
+async def _with_declined(
+    output: ModelOutput, message: object, blocks: list[object]
+) -> ModelOutput:
+    # A model that declines partway hands over to another, and what it had
+    # written until then stays in the reply, before a `fallback` block. The
+    # API takes back no thinking of it and no call without a result, so
+    # inspect_ai's converter drops both, while the client is handed them and
+    # may run the call. The converter drops them for the `fallback` block
+    # alone, so it is given what it makes of that block in its place.
+    last = max(
+        (at for at, block in enumerate(blocks) if _kind(block) == "fallback"),
+        default=0,
+    )
+    if not any(_kind(block) in _DROPPED for block in blocks[:last]):
+        return output
+    copied = cast(Any, message).model_copy(
+        update={
+            "content": [
+                anthropic_fallback(block) if _kind(block) == "fallback" else block
+                for block in blocks
+            ]
+        }
+    )
+    read = (await model_output_from_anthropic(copied)).message
+    content = cast("list[Any]", read.content)
+    handed_over = max(
+        at
+        for at, part in enumerate(content)
+        if isinstance(part, ContentData) and "fallback_metadata" in part.data
+    )
+    return with_message(
+        output,
+        read.model_copy(
+            update={
+                "model": output.message.model,
+                "content": [
+                    AddedReasoning(**dict(part))
+                    if at < handed_over and isinstance(part, ContentReasoning)
+                    else part
+                    for at, part in enumerate(content)
+                ],
+            }
+        ),
+    )
+
+
+def _unanswered(blocks: list[object]) -> list[AddedText]:
+    # Anthropic runs a server tool itself, and can end a reply before it gives
+    # the result. inspect_ai's converter keeps such a call apart until it reads
+    # the result, in a later reply, so no sentinel would see it in this one.
+    answered = {getattr(block, "tool_use_id", None) for block in blocks}
+    return [
+        AddedText(
+            text=f"{_kind(block)} without its result: {json.dumps({'name': getattr(block, 'name', None), 'server_name': getattr(block, 'server_name', None), 'input': getattr(block, 'input', None)}, ensure_ascii=False)}"
+        )
+        for block in blocks
+        if _kind(block) in ("server_tool_use", "mcp_tool_use")
+        and getattr(block, "id", None) not in answered
+    ]
 
 
 async def read_request(request: dict[str, Any]) -> list[ChatMessage]:
@@ -455,7 +536,7 @@ def _system(system: object) -> str | None:
     return None
 
 
-def _stream(body: bytes) -> object:
+def _stream(events: list[dict[str, Any]]) -> object:
     # The SDK's own accumulator, which inspect_ai's Anthropic provider also
     # relies on. inspect_ai has no public function that turns a stream into a
     # ModelOutput, so the provider's own repairs on top of the accumulator are
@@ -481,7 +562,9 @@ def _stream(body: bytes) -> object:
     # neither may change after
     done: set[int] = set()
     started = 0
-    for event in sdk_events(body, "anthropic"):
+    # each call's input as the model wrote it
+    written: dict[int, str] = {}
+    for event in events:
         kind = event.get("type")
         if kind == "ping":
             continue
@@ -511,6 +594,16 @@ def _stream(body: bytes) -> object:
                 started += 1
             elif kind == "content_block_stop":
                 done.add(index)
+        opened = event.get("message")
+        if (
+            kind == "message_start"
+            and isinstance(opened, dict)
+            and cast("dict[str, Any]", opened).get("content")
+        ):
+            # the blocks that follow are numbered from 0 as well
+            raise UnreadableError(
+                "The reply stream holds content in its message_start."
+            )
         stopped = kind == "message_stop"
         summary: dict[str, Any] | None = None
         if kind == "content_block_delta":
@@ -522,6 +615,10 @@ def _stream(body: bytes) -> object:
                         "The reply stream gives a compaction's summary to a block of another kind."
                     )
                 summary = cast("dict[str, Any]", delta)
+            elif delta_kind == "input_json_delta":
+                fragment = cast("dict[str, Any]", delta).get("partial_json")
+                at = cast(int, event["index"])
+                written[at] = written.get(at, "") + str(fragment or "")
             elif delta_kind not in _DELTAS:
                 raise UnreadableError(
                     f"The reply stream holds content of a kind that can't be read: {delta_kind!r}."
@@ -562,4 +659,22 @@ def _stream(body: bytes) -> object:
                     setattr(snapshot, field, event[field])
     if snapshot is None or not stopped:
         raise UnreadableError("The reply stream is not a complete message.")
+    for at, text in written.items():
+        # A reply that reaches its limit inside a call ends the input where it
+        # is. The accumulator then keeps what it can parse, without the last
+        # value, while the client is handed all of it. Of a key that the input
+        # gives twice it keeps the last value.
+        # It also keeps the input of the client's own tools and of a server tool
+        # alone, not of an MCP server's.
+        block = snapshot.content[at]
+        try:
+            held = loosely_read(text)
+            if held is not None:
+                block.input = held | {UNPARSED: text}
+            elif text.strip():
+                block.input = read_json(text)
+        except ValueError as ex:
+            raise UnreadableError(
+                "The reply stream holds a call whose input can't be read."
+            ) from ex
     return cast(object, snapshot)

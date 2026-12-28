@@ -23,10 +23,24 @@ from inspect_ai.model import (
     GenerateConfig,
     ModelOutput,
 )
-from inspect_ai.tool import ToolCall, ToolCallError, ToolChoice, ToolInfo
+from inspect_ai.tool import (
+    ToolCall,
+    ToolCallError,
+    ToolChoice,
+    ToolFunction,
+    ToolInfo,
+)
 from pydantic import JsonValue
 
+from . import _said
+from ._carried import (
+    ANTHROPIC_REQUEST,
+    CHAT_REQUEST,
+    GOOGLE_REQUEST,
+    RESPONSES_REQUEST,
+)
 from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
+from ._unread import UNPARSED, Known, as_sent, with_unread_input
 
 Format: TypeAlias = Literal[
     "anthropic-messages",
@@ -90,12 +104,28 @@ async def read_request(
 
     request = json_object(body, "request")
     api = _api(provider, request, format)
+    # before it is read, as a converter can write into what it reads
+    said = api.said(request)
     with noting(start):
         messages = await api.read(request)
     for message in messages:
         if isinstance(message, ChatMessageAssistant):
             _check_parsed(message, "request")
-    return messages
+    return with_unread_input(messages, _tools_shown(api, request), said, api.known)
+
+
+def _tools_shown(api: _Api, request: dict[str, Any]) -> list[object]:
+    # the tools and the tool choice a request offers, as the sentinels are
+    # shown them beside its messages
+    try:
+        tools, choice, _ = api.offered(request)
+    except Exception:
+        # `offered` says what is wrong with them, and refuses the request
+        return []
+    return [
+        *(tool.model_dump(mode="json", exclude_none=True) for tool in tools),
+        choice.name if isinstance(choice, ToolFunction) else choice,
+    ]
 
 
 async def read_opening(
@@ -180,7 +210,7 @@ def _check_parsed(message: ChatMessageAssistant, what: str) -> None:
     # nested deeper than it allows, as one with no arguments and an error,
     # while the client is handed the arguments as they were
     for call in message.tool_calls or []:
-        if call.parse_error is not None:
+        if call.parse_error is not None and UNPARSED not in call.arguments:
             raise UnreadableError(
                 f"The {what} holds a call to {call.function} whose arguments can't be read."
             )
@@ -394,6 +424,7 @@ async def amendments(
 
     api = _api_of(format)
     calls = {call.id: call for call in message.tool_calls or []}
+    message = as_sent(message)
     with noting():
         plain = await api.rejected_turn(
             message, [rejection(calls[id], why) for id, why in taken_out.items()]
@@ -1261,7 +1292,9 @@ def _check_edited(output: ModelOutput, edited: ModelOutput, edits: Edits) -> Non
     # each time it is read.
     if not output.choices or len(edited.choices) != 1:
         raise UnreadableError("The edited reply doesn't read as one message.")
-    before, after = output.message, edited.message
+    # what was added to a message says what the reply carries elsewhere, which
+    # goes with a call taken out
+    before, after = as_sent(output.message), as_sent(edited.message)
     intended = [
         (call.id, call.function, edits.modified.get(call.id, call).arguments)
         for call in before.tool_calls or []
@@ -1423,6 +1456,10 @@ class _Api:
     # the results an entry of the conversation holds
     results_in: Callable[[object], list[object]]
     pick: Callable[[list[Any], str], tuple[Any, tuple[Any, ...]]]
+    # what is known by name of the members of a request, and which message each
+    # part of one is read into
+    known: Known
+    said: Callable[[dict[str, Any]], _said.Said]
     # For an API where inspect_ai writes an eval's copy of some calls, from
     # its message alone, as calls of another kind or name than the model's
     # own: whether a call of the model's is put back in place of such a copy,
@@ -1459,6 +1496,8 @@ def _api_of(format: Format) -> _Api:
                 _anthropic.result_of,
                 _anthropic.results_in,
                 _anthropic.pick,
+                ANTHROPIC_REQUEST,
+                _said.anthropic,
             )
         case "openai-chat":
             from . import _openai
@@ -1475,6 +1514,8 @@ def _api_of(format: Format) -> _Api:
                 _openai.chat_result_of,
                 _openai.chat_results_in,
                 _openai.chat_pick,
+                CHAT_REQUEST,
+                _said.chat,
             )
         case (
             "openai-responses"
@@ -1495,6 +1536,8 @@ def _api_of(format: Format) -> _Api:
                 _openai.responses_result_of,
                 _openai.responses_results_in,
                 _openai.responses_pick,
+                RESPONSES_REQUEST,
+                _said.responses,
                 _openai.responses_put_back_from_plain,
                 _openai.responses_result_as,
             )
@@ -1517,6 +1560,8 @@ def _api_of(format: Format) -> _Api:
                 _google.result_of,
                 _google.results_in,
                 _google.pick,
+                GOOGLE_REQUEST,
+                _said.google,
                 identified=_google.identified,
             )
 

@@ -263,20 +263,19 @@ A request or reply the sidecar can't read is **unreadable**. It is treated like 
 
 ### Content inspect_ai's readers drop or merge
 
-Where an inspect_ai reader would read less than the model is sent or the client receives, the body is unreadable. Most of these gaps are also under "Asked of inspect_ai", with the fix asked for.
+A request and a reply are read as far as their reader goes, and what the reader leaves out is then added to the messages the sentinels are given ("What a body carries besides", below). The body is unreadable in the cases of this table, where text would say too little, or where what is left out could be a call that a sentinel isn't asked about. Most of these gaps are also under "Asked of inspect_ai", with the fix asked for.
 
 | What inspect_ai's reader does | Unreadable |
 | --- | --- |
-| Chat Completions takes reasoning tags such as `<think>` out of a tool result written as a string, and keeps the rest. The model is sent all of it (**measured**) | a request whose tool result would be read as less than it holds. A tool result is read whole, or not at all |
 | Responses leaves out a file in a tool result, and reads an image or file given by a `file_id` as empty, because it cannot fetch what the provider stores | a Responses request with such a part, in a tool result or a message |
 | Anthropic drops a document's `title` and `context`, which the model is sent | a request with a document that has either |
 | Chat Completions keeps neither a reply's audio nor its transcript, so a reply of audio alone would be judged empty | a reply with audio, streamed or not, and a request that sends back the model's earlier audio by its id. A user's `input_audio` is read |
 | Chat Completions skips a call in the legacy `function_call` field | a reply with one, and a request with one or its result |
 | inspect_ai does not read tools declared in the legacy `functions` and `function_call` fields | a Chat request that declares tools there |
 | Chat Completions reads only one of an assistant's text and refusal | a Chat assistant's text given together with a refusal |
-| Chat Completions merges a turn some scaffolds split, assistant(calls) → tool → assistant(content), keeping only the second assistant's content | a request whose second assistant holds anything else, such as a refusal or reasoning, or whose first assistant has a refusal the merge would overwrite. An assistant's `name` doesn't count, because the reader reads it in no turn |
+| Chat Completions merges a turn some scaffolds split, assistant(calls) → tool → assistant(content), keeping only the second assistant's content | a request whose second assistant holds anything else, such as a refusal or reasoning, or whose first assistant has a refusal the merge would overwrite. An assistant's `name` doesn't count, because the reader reads it in no turn and it is added as text |
 | inspect_ai reads a call's arguments as a JSON object. It maps another value, such as `"Tokyo"`, to the tool's first parameter only given the tool's schema, which its converters are not given | a call whose arguments are not a JSON object. Empty arguments are read as none |
-| A call whose arguments inspect_ai can't parse, such as valid JSON nested deeper than it allows, is read with no arguments and an error, while the client gets them as they were | such a call |
+| A call whose arguments inspect_ai can't parse, such as valid JSON nested deeper than it allows, is read with no arguments and an error, while the client gets them as they were | such a call, except one whose arguments end before they are whole, and one that gives a key twice |
 | Gemini reads a function response's first of `output`, `result` and `content` that isn't null, and its `error`, and drops any other field beside them. It reads a response with none of them whole | a request with a function response that holds another field beside those it reads |
 | Gemini reads a request's part that carries a thought signature as a thought alone, so inline or file media in that part is dropped. A reply's signed media is read | a request with media in a part that carries a thought signature |
 
@@ -285,6 +284,40 @@ Where an inspect_ai reader would read less than the model is sent or the client 
 - **Checked:** only the texts a reader takes spans out of. These are text parts, including one written as `{"text": ...}` alone; an assistant's text in Chat Completions and in Responses; text blocks anywhere, including in a tool result or a document made of blocks; and an assistant's text in Anthropic's format, in a request and in an Anthropic reply.
 - **Read with every span in them:** tool arguments, a user's text given as a string, and other fields a reader keeps whole.
 - **Not a span:** a `<content-internal>` marker whose body isn't base64-encoded JSON is text, and is read as text.
+
+### What a body carries besides
+
+inspect_ai's converters keep what inspect_ai has a place for, and drop or rewrite the rest without an error. The model is sent all of a request, and the client is handed all of a reply. So each body is read twice: by the converter, and then string by string (`_unread.py`). Every string it carries, in a stream too, is looked for in what a judge model is shown of the step, as `step_as_str()` writes it. One that isn't there as it was written is added to the message as text, on a line of its own:
+
+- `unrecognised input: <member>: <value>` for what a request carries, and `unrecognised output: <member>: <value>` for what a reply carries. The member is named as in the whole body, such as `content[].toolset_name`.
+- `refers to stored state that isn't shown: <member>: <value>` for a member that points to what the provider keeps and that a request is read without: an Anthropic `thread` that goes on from an earlier reply or a `container`, and a Gemini `continuationToken`. It is said each time, as nobody is shown what it points to.
+
+How it is held:
+
+- **Nothing has to know a new member.** A sentinel sees it on the day a provider adds it. A value under a name that no document has is given whole, with its keys, numbers and flags.
+- **A member counts as shown only where it is shown itself.** The same words in another member or another message don't count, as a judge model would not see that they stand in this one as well, and a system message or an old message may not be in its prompt at all. So a member is taken to be shown only if it is one that the converter gives (`read_members.json`, written by `scripts/generate_read_members.py`), and its text, as it was written, is in the message that its own part of the body was read into.
+- **What a judge model is shown counts, not what the step holds.** A rule in code can read a citation, or the value of a `<content-internal>` span, on a part of the message. A judge model isn't shown either, so both are added. An attribute of a `<think>` tag is in neither, and so is added with the text it stood in.
+- **The members that no model reads or wrote are left out by name** (`_carried.py`): ids, signatures, counts, settings of how a model is run, a client's secrets, why a reply ended, and what a reply gives back of its request. Each of them needs that reason. A stream's pieces of one string are put together first, and each event's members are named as the whole reply's.
+- **A test holds it for every member of the providers' own documents.** `tests/sidecar/test_unread.py` puts a marker in each string that a request and a reply of each format can hold, a reply streamed and not, and looks for it in the prompt that a monitor gets with the default `StepPreprocessor`. `tests/sidecar/data/refused-kinds.json` lists each kind of block, item, part and tool that is refused. `scripts/generate_body_members.py` writes the bodies from the documents.
+- **One line each.** A name or a value with a line break, or with a character that isn't seen, is written as JSON writes it, so none can look like the next line of the prompt.
+- **What was added is never sent to the provider.** It isn't a turn as the model or the client made it, so a rejected turn that goes back to the model, and a call put back, are written without it (`as_sent`).
+
+**A line stands where its member does.** A converter doesn't say which message it read an entry into. The sidecar tells it by where the entry stands, from how the converter splits and joins entries (`_said.py`): a Chat message is a message, a user turn of Anthropic's or Gemini's is one for each tool result and each run of other blocks, and the items a model made in a row are one in Responses. The roles this gives are compared with those of the messages that were read. Where they differ, no part is taken to be shown, and all of it is given with the newest message.
+
+- **What an entry of the conversation carries** is added to the message it was read into. A line about a system or developer entry stands with that entry, and so a default prompt leaves out both.
+- **What a request carries beside its conversation**, such as a new setting or a tool's `input_examples`, is added to the newest message. A monitor is shown the tools with each request, whatever window it sets, and this is shown as they are: a default prompt leaves out system messages, a window can show the newest messages alone, and `Host.score` cuts the oldest from a prompt that is too long. It never cuts the newest one. Where that is too much for the monitor's model, `Host.score` raises an error and the request is refused, as it is for a tool's description that is too long. A request that ends with a system message has these lines in the newest message of another role as well.
+- **A message is known by what the conversation says** (`sent_keys`), so it keeps its id when the next request gives the same lines with its own newest message. When the same messages come with something else beside them, the newest one counts as new.
+
+By design, a default prompt still leaves out system messages (`omit_system`), and shows an image or a document only as a placeholder (`on_unrenderable`). A reply whose HTTP status isn't a success is not judged ("What happens to traffic the sidecar can't read").
+
+Four gaps have a reading of their own, as text would say too little of them:
+
+- **What a model wrote before it declined.** With Anthropic's server-side fallbacks, a model that declines partway hands over to another, and the reply keeps what it had written before a `fallback` block. The API takes back no thinking of it and no call without a result, so inspect_ai's converter drops both. The client still receives them and can run the call. So each call is judged as any call is, and the thinking is in the message.
+- **A call whose arguments aren't one plain JSON object.** Arguments that a reply's limit cut off end where the reply does, and are read as far as they go. Of a key that they give twice the last value is read, while a client may take the first. In both cases the argument `unparsed_arguments` holds all of the text as the model wrote it. Any other text that isn't a JSON object, such as one with more after it, is unreadable: a rule in code would be shown a call without its arguments.
+- **A call of an Anthropic server tool whose result isn't in the body**, as when the turn pauses. The converter keeps it apart until the result comes in a later reply. The message says the tool, its server and its input at once.
+- **A Responses stream whose events give a call that its last response doesn't**, or other arguments for one. Clients differ in which of the two they act on, so the reply is unreadable.
+
+A whole body that gives a key twice in one object is unreadable, since the provider or the client may take the value that wasn't judged.
 
 ### Tools a request declares
 
@@ -2594,11 +2627,13 @@ The resolved contract needs acceptance cases for grouped calls with mixed answer
 
 ## Asked of inspect_ai
 
-Each ask below names what the sidecar does until inspect_ai has it. Where a converter loses part of a message, the sidecar treats any request or reply holding that part as unreadable, so that nothing passes unjudged.
+Each ask below names what the sidecar does until inspect_ai has it. What a converter loses of a request or a reply the sidecar adds to the message as text (section 2, "What a body carries besides"), or it treats the body as unreadable, so that nothing passes unjudged.
 
 - **A public function for each provider that turns stream events into a `ModelOutput`.** Each provider has this logic inside it, with its repairs for SDK defects. Making it callable on another stream would put the private Anthropic accumulator, and the Google provider's class that joins a Gemini stream, behind inspect_ai's API.
 - **Public converters that read a dict as leniently as the SDK does.** `inspect_ai.model.model_output_from_openai` and `model_output_from_openai_responses` run pydantic's strict `model_validate` on a dict. So a value the installed OpenAI SDK doesn't know yet, such as a new `finish_reason`, raises an error, and the sidecar must treat the turn as unreadable. inspect_ai's own providers pass objects the SDK built leniently, so only a caller decoding raw JSON, like the sidecar, is affected.
 - **A converter that says so when it meets a block it does not recognise, or a Beta type.** The Anthropic converter returns less than it was given, with no error.
+- **An Anthropic converter that keeps what a model wrote before it declined, marked as declined.** `inspect_ai.model.model_output_from_anthropic` drops the thinking and the calls before a `fallback` block. The sidecar gives the converter what it makes of a `fallback` block in the block's place, which keeps them.
+- **An Anthropic converter that gives a server tool's call before its result comes**, and one that gives the text of arguments a reply's limit cut off, or that give a key twice.
 - **A Gemini reader that keeps the ids a request gives its calls and responses.** `inspect_ai.model.messages_from_google` makes up a new id for each call and response at each read, and pairs no response with its call, so the sidecar gives each the id it is known by after reading (section 3).
 - **A Gemini reader that keeps every field of a function response.** `inspect_ai.model.messages_from_google` reads a response's first of `output`, `result` and `content` that isn't null, and its `error`, and drops any other field beside them. Until then, a request with such a field is unreadable.
 - **A Gemini reader that keeps media a thought signature is attached to.** `inspect_ai.model.messages_from_google` reads a request's part that carries a thought signature as a thought alone, and drops the part's inline or file media. Until then, a request with such a part is unreadable.
@@ -2607,7 +2642,7 @@ Each ask below names what the sidecar does until inspect_ai has it. Where a conv
 - **A Chat Completions converter that reads a reply's audio.** `inspect_ai.model.model_output_from_openai` keeps neither the audio nor its transcript, and skips a call in the legacy `function_call` field. Until then, a reply with audio, a request that sends the model's earlier audio back, and a reply or request with a `function_call` are unreadable.
 - **OpenAI converters that take the request's tools.** `model_output_from_openai`, `model_output_from_openai_responses` and their request readers parse a call's arguments without the tools' schemas, so arguments that aren't a JSON object are read as none. Until then, such a call is unreadable.
 - **A public reader of `<content-internal>` spans.** The sidecar checks that each span's value is kept, so it reads the spans in a text with `parse_content_with_internal_blocks` from `inspect_ai.model._internal`, as the readers do.
-- **A Chat Completions converter that keeps a tool result whole.** `inspect_ai.model.messages_from_openai` takes reasoning tags out of a tool result written as a string, and keeps only the rest. Until then, a request with such a result is unreadable.
+- **A Chat Completions converter that keeps a tool result whole.** `inspect_ai.model.messages_from_openai` takes reasoning tags out of a tool result written as a string, and keeps only the rest. Until then, the sidecar gives such a result as it was sent.
 - **A public function that writes a message in Anthropic's format**, as there is for OpenAI's.
 - **A public way to run the converters with state of their own.** The Anthropic and OpenAI Responses converters note what a message can't hold in state inspect_ai binds to each sample (`init_sample_assistant_internal`), and otherwise fall back to one default shared by the whole process. The sidecar runs no sample, so it binds the private context variables itself, and keeps the notes for each conversation and each rejected turn.
 - **A Responses converter that keeps a tool result's file, and says so on a `file_id`.** `inspect_ai.model.messages_from_openai_responses` leaves out a file in a tool result, and silently reads an image or file given by a `file_id` as an empty one. Until then, a request with such a part is unreadable.

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, cast
 
 from inspect_ai.model import (
@@ -20,10 +21,20 @@ from inspect_ai.model import (
     model_output_from_openai,
     model_output_from_openai_responses,
 )
+from inspect_ai.tool import ToolCall
+from pydantic import BaseModel
 
+from ._carried import (
+    CHAT_REPLY,
+    RESPONSES_REPLY,
+    chat_stream,
+    responses_stream,
+)
+from ._carried import reply as whole_reply
 from ._exchange import is_event_stream
 from ._inspect_ai import is_assistant_item
-from ._json import read_json
+from ._json import loosely_read, read_json
+from ._unread import UNPARSED, with_message, with_unread
 from ._wire import (
     Edits,
     Spliced,
@@ -58,12 +69,14 @@ async def read_reply(
         if chat:
             _check_choices(events, "delta")
         reply = _chat_stream(events) if chat else _responses_stream(events)
+        carried = chat_stream(events) if chat else responses_stream(events)
         if getattr(reply, "object", None) == "response.compaction":
             raise UnreadableError(
                 "The reply is a compaction, which the request didn't ask for."
             )
     else:
         parsed = json_object(body, "reply")
+        carried = whole_reply(parsed)
         compacted = parsed.get("object") == "response.compaction"
         if compaction is None:
             compaction = compacted and not chat
@@ -76,7 +89,17 @@ async def read_reply(
                 else "The compaction's reply is not a compaction."
             )
         if compaction:
-            return _compaction(parsed)
+            # the messages it kept of its request are no part of what it made
+            made = [
+                item
+                for item in cast("list[object]", parsed.get("output") or [])
+                if not _is_kept(item)
+            ]
+            return with_unread(
+                _compaction(parsed),
+                whole_reply(parsed | {"output": made}),
+                RESPONSES_REPLY,
+            )
         if chat is None:
             kind = parsed.get("object")
             if kind not in ("chat.completion", "response"):
@@ -117,7 +140,71 @@ async def read_reply(
         raise UnreadableError(
             "The reply holds more than one choice, and only the first would be judged."
         )
-    return output
+    if output.choices:
+        choices = cast("list[Any]", getattr(reply, "choices", None) or [])
+        items = cast("list[Any]", getattr(reply, "output", None) or [])
+        made = [choice.message for choice in choices] if chat else items
+        written = {id: text for part in made for id, text in _written(part).items()}
+        output = with_message(output, _as_written(output.message, written, "reply"))
+    return with_unread(output, carried, CHAT_REPLY if chat else RESPONSES_REPLY)
+
+
+def _written(message: object) -> dict[str, str]:
+    # each function call's arguments as the model wrote them, by the call's id:
+    # of a Chat Completions message, or of a Responses item
+    entry = _dumped(message)
+    calls = [
+        (_id(call, "id"), _dumped(_dumped(call).get("function")).get("arguments"))
+        for call in cast("list[object]", entry.get("tool_calls") or [])
+    ]
+    if entry.get("type") == "function_call":
+        calls.append((_id(entry, "call_id"), entry.get("arguments")))
+    return {id: text for id, text in calls if id is not None and isinstance(text, str)}
+
+
+def _dumped(value: object) -> dict[str, Any]:
+    # an object of a body, or what the SDK built of one
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
+
+
+def _as_written(
+    message: ChatMessageAssistant, written: Mapping[str, str], what: str
+) -> ChatMessageAssistant:
+    # A reply that reaches its limit inside a call ends the arguments where
+    # they are. inspect_ai can't parse them, so it reads the call as one with
+    # none, while the client is handed them all, and can send them back. And of
+    # a key that they give twice inspect_ai keeps the last value.
+    calls: list[ToolCall] = []
+    for call in message.tool_calls or []:
+        text = written.get(call.id, "")
+        try:
+            held = loosely_read(text)
+        except ValueError as ex:
+            raise UnreadableError(
+                f"The {what} holds a call to {call.function} whose arguments can't be read."
+            ) from ex
+        calls.append(
+            call if held is None else replace(call, arguments=held | {UNPARSED: text})
+        )
+    if not calls:
+        return message
+    return message.model_copy(update={"tool_calls": calls})
+
+
+def _all_as_written(
+    messages: list[ChatMessage], entries: list[object]
+) -> list[ChatMessage]:
+    written: dict[str, str] = {}
+    for entry in entries:
+        written |= _written(entry)
+    return [
+        _as_written(message, written, "request")
+        if isinstance(message, ChatMessageAssistant)
+        else message
+        for message in messages
+    ]
 
 
 def _compaction(reply: dict[str, Any]) -> ModelOutput:
@@ -131,7 +218,7 @@ def _compaction(reply: dict[str, Any]) -> ModelOutput:
     for item in cast("list[object]", reply.get("output") or []):
         entry = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
         kind = entry.get("type")
-        if kind == "message" and entry.get("role") in ("user", "developer", "system"):
+        if _is_kept(entry):
             continue
         if kind != "compaction":
             raise UnreadableError(
@@ -149,6 +236,15 @@ def _compaction(reply: dict[str, Any]) -> ModelOutput:
             )
         ],
         usage=_compaction_usage(reply.get("usage")),
+    )
+
+
+def _is_kept(item: object) -> bool:
+    entry = cast("dict[str, Any]", item) if isinstance(item, dict) else {}
+    return entry.get("type") == "message" and entry.get("role") in (
+        "user",
+        "developer",
+        "system",
     )
 
 
@@ -587,6 +683,47 @@ _STREAMED = {
 """The field each kind of call streams in deltas, and the prefix of the events that stream it."""
 
 
+def _check_calls_given(events: list[dict[str, Any]], output: list[object]) -> None:
+    # A client may run a call when an event gives it as done, or ask a person to
+    # approve it, and what is judged is the call as the response that ends the
+    # stream holds it. So each event that gives a call must give that one.
+    items: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    others: dict[str, list[dict[str, Any]]] = {}
+    kinds = {
+        cast("dict[str, Any]", item).get("type")
+        for item in output
+        if isinstance(item, dict)
+    }
+    for event in events:
+        kind = str(event.get("type"))
+        index = repr(event.get("output_index"))
+        item = event.get("item")
+        if kind in _ITEM_EVENTS and isinstance(item, dict):
+            entry = cast("dict[str, Any]", item)
+            if entry.get("type") not in kinds:
+                raise UnreadableError(
+                    f"The reply stream gives an item of a kind that its response doesn't hold: {entry.get('type')!r}."
+                )
+            if _call_id(entry) is not None:
+                items.setdefault(index, []).append((kind, entry))
+        elif kind.startswith(tuple(prefix for _, prefix in _STREAMED.values())):
+            others.setdefault(index, []).append(event)
+    held = {
+        _call_id(item): cast("dict[str, Any]", item)
+        for item in output
+        if _call_id(item)
+    }
+    placed = {repr(at): item for at, item in enumerate(output)}
+    for index in [*items, *(index for index in others if index not in items)]:
+        given = items.get(index, [])
+        out = _dumped(held.get(_call_id(given[0][1])) if given else placed.get(index))
+        if _call_id(out) is None:
+            raise UnreadableError(
+                "The reply stream gives a call that its response doesn't hold."
+            )
+        _check_streamed_call(out, given, others.get(index, []))
+
+
 def _check_streamed_call(
     out: dict[str, Any],
     items: list[tuple[str, dict[str, Any]]],
@@ -602,7 +739,7 @@ def _check_streamed_call(
             if key not in ("status", field)
         ):
             raise UnreadableError(
-                "The edited reply stream gives a call other details in an event than in the output."
+                "The reply stream gives a call other details in an event than in the output."
             )
         if not field:
             continue
@@ -620,7 +757,7 @@ def _check_streamed_call(
             if key in out and key not in ("type", "status", field)
         ):
             raise UnreadableError(
-                "The edited reply stream gives a call other details in an event than in the output."
+                "The reply stream gives a call other details in an event than in the output."
             )
         if prefix and kind == f"{prefix}.delta":
             streamed += str(data.get("delta", ""))
@@ -628,7 +765,7 @@ def _check_streamed_call(
             heard.append(str(data.get(field)))
         else:
             raise UnreadableError(
-                f"The edited reply stream gives a call's details in a {kind!r} event, which this sentinel server can't check."
+                f"The reply stream gives a call's details in a {kind!r} event, which this sentinel server can't check."
             )
     if not field:
         return
@@ -637,7 +774,7 @@ def _check_streamed_call(
         heard.append(streamed)
     if len({*heard, whole}) != 1:
         raise UnreadableError(
-            "The edited reply stream gives a call different arguments in different events."
+            "The reply stream gives a call different arguments in different events."
         )
 
 
@@ -698,28 +835,31 @@ async def read_chat_request(request: dict[str, Any]) -> list[ChatMessage]:
     except Exception as ex:
         # the converters raise errors of many kinds on content they can't read
         raise UnreadableError("The request holds a message that can't be read.") from ex
-    _check_results(cast("list[object]", messages), read)
+    read = _with_results_as_sent(cast("list[object]", messages), read)
     check_internal_kept(texts, read, "request")
-    return read
+    return _all_as_written(read, cast("list[object]", messages))
 
 
-def _check_results(messages: list[object], read: list[ChatMessage]) -> None:
+def _with_results_as_sent(
+    messages: list[object], read: list[ChatMessage]
+) -> list[ChatMessage]:
     # inspect_ai's Chat Completions converter takes reasoning tags out of a
     # tool result written as a string, and keeps only the rest of it, while
-    # the model is sent all of it. A result read as anything but what was
-    # sent is unreadable, rather than judged with part of it unseen.
+    # the model is sent all of it.
     sent = [
         cast("dict[str, Any]", entry).get("content")
         for entry in messages
         if isinstance(entry, dict)
         and cast("dict[str, Any]", entry).get("role") == "tool"
     ]
-    results = [message for message in read if isinstance(message, ChatMessageTool)]
-    for content, result in zip(sent, results, strict=False):
-        if isinstance(content, str) and result.text != content:
-            raise UnreadableError(
-                "The request holds a tool result that would be read as less than the model is sent."
-            )
+    at = [n for n, message in enumerate(read) if isinstance(message, ChatMessageTool)]
+    if len(at) != len(sent):
+        raise UnreadableError("The request holds a tool result that can't be read.")
+    whole = list(read)
+    for position, content in zip(at, sent, strict=True):
+        if isinstance(content, str) and read[position].text != content:
+            whole[position] = read[position].model_copy(update={"content": content})
+    return whole
 
 
 async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
@@ -766,6 +906,7 @@ async def read_responses_request(request: dict[str, Any]) -> list[ChatMessage]:
         # the converters raise errors of many kinds on content they can't read
         raise UnreadableError("The request holds input that can't be read.") from ex
     check_internal_kept(texts, messages, "request")
+    messages = _all_as_written(messages, cast("list[object]", entries))
     instructions = request.get("instructions")
     if isinstance(instructions, str) and instructions:
         return [ChatMessageSystem(content=instructions), *messages]
@@ -1254,5 +1395,9 @@ def _responses_stream(events: list[dict[str, Any]]) -> object:
                     raise UnreadableError(
                         "The reply stream goes on after its response ended."
                     )
-                return _response(cast("dict[str, Any]", response))
+                whole = cast("dict[str, Any]", response)
+                _check_calls_given(
+                    events, cast("list[object]", whole.get("output") or [])
+                )
+                return _response(whole)
     raise UnreadableError("The reply stream is not a complete response.")

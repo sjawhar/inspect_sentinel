@@ -178,6 +178,7 @@ from ._state import (
     reached,
     resolve_input,
 )
+from ._unread import as_made, as_sent, of_conversation
 from ._wire import (
     COUNT_FORMATS,
     Amendment,
@@ -2715,7 +2716,7 @@ class Handler:
         answer: Answer = Replace(request.body) if restored else Pass()
         # only what the client sent holds results to judge: what the sidecar
         # adds below is its own writing
-        client = messages
+        client = [of_conversation(message) for message in messages]
         # a conversation that holds two calls with one id can't be read, as
         # which of the two a result is of can't be told
         called = _calls(client)
@@ -2723,7 +2724,7 @@ class Handler:
         # that do: a run's key is shared by conversations that open alike. A
         # client that was handed a rejected turn, as an Inspect eval is in the
         # judgment it asked for, may already have put it back itself.
-        holds = {_digest(message) for message in messages}
+        holds = {_digest(as_sent(message)) for message in messages}
         continued = [
             rejected
             for rejected in conversation.rejected
@@ -3083,7 +3084,7 @@ class Handler:
                 _withhold_ended(held, message, call.id, rejected, modified)
                 return self._end(held, run, f"at the call to {call.function}")
             if decision.action == "modify" and decision.modified is not None:
-                modified[call.id] = decision.modified
+                modified[call.id] = as_made(decision.modified)
             else:
                 rejected.append((call, decision))
         refusal = self._ended_meanwhile(held, run)
@@ -3191,7 +3192,7 @@ class Handler:
             raise UnreadableError(
                 "The reply as edited changes what the client was already sent."
             )
-        calls = message.tool_calls or []
+        calls = as_sent(message).tool_calls or []
         conversation.edited.append(
             Edited(
                 sent=held.sent,
@@ -3283,7 +3284,8 @@ class Handler:
         if point is None:
             point = Rejected(held.sent, held.mark, [])
             conversation.rejected.append(point)
-        point.turns.append((message, told, noted))
+        # as a later request holds it, whoever puts it back
+        point.turns.append((as_sent(message), told, noted))
         point.written.append(written)
         return Refuse(
             self._reject_status,

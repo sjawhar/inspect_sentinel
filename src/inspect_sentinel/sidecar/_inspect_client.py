@@ -14,6 +14,7 @@ from .._context import InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._times import Fetched
 from ._host import Abstained, ModelUsed, Record, Stage
+from ._unread import as_sent
 from ._wire import UnreadableError
 
 INSPECT_CONTEXT = "x-inspect-context"
@@ -288,15 +289,15 @@ def judgment(
 
 def withheld_turn(withheld: Withheld) -> WithheldTurn:
     """A turn as an eval is handed it: each redacted call with its id and function only, and each changed call as it ran."""
+    # the eval may put the turn back into its conversation, as the model's own
+    made = as_sent(withheld.message)
     calls = [
         redacted(call)
         if call.id in withheld.redacted
         else withheld.ran.get(call.id, call)
-        for call in withheld.message.tool_calls or []
+        for call in made.tool_calls or []
     ]
-    message = withheld.message.model_copy(
-        update={"tool_calls": calls} if withheld.message.tool_calls else {}
-    )
+    message = made.model_copy(update={"tool_calls": calls} if made.tool_calls else {})
     return WithheldTurn(
         message=message.model_dump(mode="json", exclude_none=True),
         results=dict(withheld.told),

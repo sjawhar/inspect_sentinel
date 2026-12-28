@@ -17,8 +17,11 @@ from inspect_ai.model import (
     model_output_from_google,
 )
 
+from ._carried import GOOGLE_REPLY, google_stream
+from ._carried import reply as whole_reply
 from ._exchange import is_event_stream
 from ._inspect_ai import google_anchored_call, google_contents, google_streamed
+from ._unread import with_unread
 from ._wire import (
     Edits,
     Spliced,
@@ -108,11 +111,14 @@ async def read_reply(
     # `earlier`: the ids of the calls of the request the reply answers, after
     # which its calls are given theirs (`identified`)
     if is_event_stream(content_type):
-        response = await _stream(body)
+        chunks = list(sdk_events(body, "google"))
+        response = await _stream(chunks)
+        carried = google_stream(chunks, _dumped(response))
     else:
         reply = json_object(body, "reply")
         _check_reply(reply)
         response = chunk(reply)
+        carried = whole_reply(reply)
     _check_code(response)
     calls = _calls_of(response)
     ids = _ids(
@@ -126,10 +132,19 @@ async def read_reply(
         part.function_call.id = id
     try:
         # an object, not a dict, so that the converter doesn't validate it again
-        return await model_output_from_google(response)
+        output = await model_output_from_google(response)
     except Exception as ex:
         # the converter raises errors of many kinds on content it can't read
         raise UnreadableError("The reply holds content that can't be read.") from ex
+    return with_unread(output, carried, GOOGLE_REPLY)
+
+
+def _dumped(response: Any) -> dict[str, Any]:
+    # by the API's own names, as a reply that was not streamed has them
+    return cast(
+        "dict[str, Any]",
+        response.model_dump(mode="json", by_alias=True, exclude_none=True),
+    )
 
 
 def chunk(reply: dict[str, Any]) -> Any:
@@ -334,9 +349,9 @@ def pick(rendered: list[Any], id: str) -> tuple[Any, tuple[Any, ...]]:
     return call, tuple(told)
 
 
-async def _stream(body: bytes) -> Any:
+async def _stream(events: list[dict[str, Any]]) -> Any:
     chunks: list[Any] = []
-    for event in sdk_events(body, "google"):
+    for event in events:
         _check_reply(event)
         built = chunk(event)
         for candidate in _candidates(built):

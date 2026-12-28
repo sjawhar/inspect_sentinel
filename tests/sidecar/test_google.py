@@ -29,6 +29,7 @@ from inspect_sentinel.sidecar import (
 )
 from inspect_sentinel.sidecar._errors import error_body, error_event
 from inspect_sentinel.sidecar._exchange import Refuse
+from inspect_sentinel.sidecar._unread import as_sent
 from inspect_sentinel.sidecar._wire import Format, offered, sdk_events
 from tests.sidecar._traffic import (
     JSON,
@@ -177,7 +178,11 @@ async def test_a_response_answers_its_call_by_id_or_else_by_function_in_order() 
     [assistant] = [m for m in messages if isinstance(m, ChatMessageAssistant)]
     first, second, own = assistant.tool_calls or []
     assert own.id == "own" and len({first.id, second.id, own.id}) == 3
-    told = {m.text: m.tool_call_id for m in messages if isinstance(m, ChatMessageTool)}
+    told = {
+        as_sent(m).text: m.tool_call_id
+        for m in messages
+        if isinstance(m, ChatMessageTool)
+    }
     assert told == {"g": second.id, "2": "own", "1": first.id, "none": None}
 
 

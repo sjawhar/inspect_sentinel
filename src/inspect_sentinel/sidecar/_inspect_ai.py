@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from inspect_ai.model import (
     ChatMessage,
+    ContentData,
     ContentReasoning,
     GenerateConfig,
     Model,
@@ -254,6 +255,18 @@ async def anthropic_message(message: ChatMessage) -> dict[str, Any]:
     )
 
     return cast("dict[str, Any]", await message_param(message))
+
+
+def anthropic_fallback(block: object) -> ContentData:
+    """What inspect_ai's converter makes of a `fallback` block of an Anthropic reply, which it takes in the block's place.
+
+    Asked of inspect_ai: that a reply's blocks before a `fallback` block be kept, marked as declined.
+    """
+    from inspect_ai.model._providers.anthropic import (  # pyright: ignore[reportMissingTypeStubs]
+        _content_data_for_fallback,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    return _content_data_for_fallback(block)
 
 
 def anthropic_offered(
