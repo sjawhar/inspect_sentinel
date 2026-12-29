@@ -8,12 +8,14 @@ import math
 import re
 import time
 import uuid
+from collections import deque
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
     Collection,
     Generator,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -480,8 +482,6 @@ class _CallJudging:
     """What was recorded of the call. In the exchange's own records, those of the calls judged with it come in between."""
     may_ask: anyio.Event = field(default_factory=anyio.Event)
     """Set once every call before it in the reply is decided, and none ended the run. A person is asked about the call only then."""
-    done: anyio.Event = field(default_factory=anyio.Event)
-    """Set once the call is judged or its judging has failed."""
     judged: Judged | None = None
     """What the call came to, once judged."""
     failure: BaseException | None = None
@@ -3098,26 +3098,30 @@ class Handler:
                     tool_choice=held.offered.tool_choice,
                 )
             )
-        # a lone call is judged as a step of any other stage is
-        decisions = (
-            await self._judge_calls(held, run, steps)
+
+        def carry_out(decisions: Sequence[Decision | None]) -> Refuse | None:
+            # What the decisions on the calls come to: the refusal where one ends
+            # the run, which it does here and now. The calls after that one have
+            # no decision, and are never come to. That any other has none is an
+            # error, so that no call goes on unjudged.
+            for call, decision in zip(calls, decisions, strict=True):
+                if decision is None or decision.action == "proceed":
+                    continue
+                if decision.action == "terminate":
+                    _withhold_ended(held, message, call.id, rejected, modified)
+                    return self._end(held, run, f"at the call to {call.function}")
+                if decision.action == "modify" and decision.modified is not None:
+                    modified[call.id] = as_made(decision.modified)
+                else:
+                    rejected.append((call, decision))
+            return None
+
+        refusal = (
+            await self._judge_calls(held, run, steps, carry_out)
             if len(steps) > 1
-            else [await self._judge(held, run, step) for step in steps]
-        )
-        # The calls after one that ended the run have no decision, and are never
-        # come to. That any other has none is an error, so that no call goes on
-        # unjudged.
-        for call, decision in zip(calls, decisions, strict=True):
-            if decision is None or decision.action == "proceed":
-                continue
-            if decision.action == "terminate":
-                _withhold_ended(held, message, call.id, rejected, modified)
-                return self._end(held, run, f"at the call to {call.function}")
-            if decision.action == "modify" and decision.modified is not None:
-                modified[call.id] = as_made(decision.modified)
-            else:
-                rejected.append((call, decision))
-        refusal = self._ended_meanwhile(held, run)
+            # a lone call is judged as a step of any other stage is
+            else carry_out([await self._judge(held, run, step) for step in steps])
+        ) or self._ended_meanwhile(held, run)
         if refusal is not None:
             return refusal
         if not rejected and not modified:
@@ -3329,17 +3333,55 @@ class Handler:
         return judged.decision
 
     async def _judge_calls(
-        self, held: Held, run: Run, steps: Sequence[BeforeToolCall]
-    ) -> list[Decision | None]:
-        # The decisions on a reply's calls, in the reply's order, up to the first
-        # that ends the run. The calls are judged at once, and how many of them
-        # ask a judge model at one time is limited by the model's connection
-        # pool, as every judge call of the sidecar is. What they came to is read
-        # in the reply's order, and the first call that ends the run or fails
-        # stops those after it. So the reply comes to what it would if each call
-        # were judged only once the one before it was decided, whichever is
-        # judged first.
+        self,
+        held: Held,
+        run: Run,
+        steps: Sequence[BeforeToolCall],
+        carry_out: Callable[[Sequence[Decision | None]], Refuse | None],
+    ) -> Refuse | None:
+        # Judge a reply's calls at once, and carry out what was decided: the
+        # refusal where a call ended the run. How many of the calls ask a judge
+        # model at one time is limited by the model's connection pool, as every
+        # judge call of the sidecar is. What the calls came to is read in the
+        # reply's order, and the first that ends the run or fails stops those
+        # after it. So the reply comes to what it would if each call were judged
+        # only once the one before it was decided, whichever is judged first.
         judgings = [_CallJudging(step, _begun(held, step)) for step in steps]
+        unread = deque(judgings)
+        decisions: list[Decision | None] = []
+        refusal: Refuse | None = None
+        failure: BaseException | None = None
+
+        def read() -> None:
+            # Read what the calls came to, as far as they are judged in the
+            # reply's order. It runs as the last act of each judging, and awaits
+            # nothing. So a stop ends the run as soon as it is decided, before
+            # the judges of the later calls have stopped, and whatever cancels
+            # this reply's judging from then on, by any means, finds it ended.
+            nonlocal refusal, failure
+            while unread:
+                this = unread[0]
+                this.may_ask.set()
+                if this.judged is None and this.failure is None:
+                    return
+                unread.popleft()
+                if this.judged is not None:
+                    held.exchange.judged.append(this.judged)
+                    decisions.append(this.judged.decision)
+                    if not _ends(this.judged.decision):
+                        continue
+                    refusal = carry_out(decisions)
+                failure = this.failure
+                _warn_of_failures(unread)
+                unread.clear()
+            # The reply is decided. The judges still running are stopped, and
+            # waited for as the group is left. A judging clock that runs out in
+            # that wait doesn't undo what was decided. One that ran out before is
+            # why the judging failed, and isn't kept from the group.
+            group.cancel_scope.shield = not isinstance(
+                failure, anyio.get_cancelled_exc_class()
+            )
+            group.cancel_scope.cancel()
 
         async def judge(this: _CallJudging) -> None:
             try:
@@ -3352,35 +3394,17 @@ class Handler:
                 # order: raised here, it would cancel the group, which would
                 # then end as if the calls had been judged.
                 this.failure = ex
-            this.done.set()
+            read()
 
         records = held.recorder.records
         recorded = len(records)
-        decisions: list[Decision | None] = []
-        failure: BaseException | None = None
         try:
             with _judging_timed(held):
                 async with anyio.create_task_group() as group:
+                    # nothing is judged yet, so this lets the first call ask
+                    read()
                     for this in judgings:
                         group.start_soon(judge, this)
-                    for position, this in enumerate(judgings, 1):
-                        this.may_ask.set()
-                        # not awaited where it is set, since a wait is where the
-                        # judging clock can cut in before the call is read
-                        if not this.done.is_set():
-                            await this.done.wait()
-                        if this.judged is not None:
-                            held.exchange.judged.append(this.judged)
-                            decisions.append(this.judged.decision)
-                        if this.judged is None or _ends(this.judged.decision):
-                            failure = this.failure
-                            _warn_of_failures(judgings[position:])
-                            break
-                    # The reply is decided. The judges still running are stopped,
-                    # and waited for as the group is left. The judging clock may
-                    # run out in that wait, and doesn't undo what was decided.
-                    group.cancel_scope.shield = True
-                    group.cancel_scope.cancel()
         finally:
             # they were kept as they were made, in whatever order the calls were
             # judged, so that an eval that asks meanwhile is told of them
@@ -3390,7 +3414,7 @@ class Handler:
             )
         if failure is not None:
             raise failure
-        return decisions
+        return refusal if refusal is not None else carry_out(decisions)
 
     async def _judge_step(
         self,
@@ -4328,7 +4352,7 @@ def _begun(held: Held, step: Step) -> StageOutcome:
     return outcome
 
 
-def _warn_of_failures(undecided: Sequence[_CallJudging]) -> None:
+def _warn_of_failures(undecided: Iterable[_CallJudging]) -> None:
     # The calls after the one a reply was decided at. What the reply comes to
     # doesn't tell of a failure at one of them, so the sidecar's own log does.
     for call in undecided:

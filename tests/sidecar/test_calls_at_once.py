@@ -309,8 +309,8 @@ async def test_a_stop_holds_though_the_time_runs_out_while_later_judges_are_stop
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
 async def test_a_reply_whose_calls_were_not_all_decided_never_goes_on() -> None:
     # The task that judges Tokyo's call ends cancelled though its judge let the
-    # call go, and takes the group that judges the calls with it. No judging
-    # failed, and Paris's never finished.
+    # call go, and takes with it the group that judges the calls, Paris's too,
+    # which was never decided.
     paris = anyio.Event()
 
     @protocol(portable=False)
@@ -331,7 +331,7 @@ async def test_a_reply_whose_calls_were_not_all_decided_never_goes_on() -> None:
     handler = Handler(cancels_its_own_task())
     await handler.request(request())
 
-    with anyio.fail_after(10), pytest.raises(ValueError, match="shorter"):
+    with anyio.fail_after(10), pytest.raises(anyio.get_cancelled_exc_class()):
         await handler.reply(
             reply(message(weather("Paris"), weather("Tokyo", "toolu_2")))
         )
