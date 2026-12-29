@@ -26,6 +26,7 @@ from inspect_sentinel.sidecar import (
     Handler,
     JudgingTimeoutError,
     Refuse,
+    _handler,
     _history,
     _json,
     _wire,
@@ -491,3 +492,40 @@ async def test_no_call_stays_with_the_timers_of_its_judging(evals: bool) -> None
             await handler.reply(reply(message(weather("Paris")), id=f"x{n}"))
 
         assert held() == before
+
+
+@protocol
+def keeps_what_it_raises(raised: list[weakref.ref[Broke]]) -> Protocol:
+    """Fail at every request with an exception that its own frame still holds, as a sentinel or a library may."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        error = Broke("The rule broke.")
+        raised.append(weakref.ref(error))
+        raise error
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_what_a_sentinel_leaves_in_cycles_is_bounded_by_the_bytes_judged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_handler, "COLLECT_EVERY", 1_000_000)
+    raised: list[weakref.ref[Broke]] = []
+    handler = Handler(keeps_what_it_raises(raised))
+    left: list[int] = []
+
+    gc.collect()
+    gc.disable()
+    try:
+        for n in range(30):
+            with pytest.raises(Broke):
+                await handler.request(request(f"x{n}", "r" * 100_000))
+            left.append(sum(error() is not None for error in raised))
+    finally:
+        gc.enable()
+
+    # ten requests come to the bytes, and the one after them has them freed
+    assert max(left) == 10

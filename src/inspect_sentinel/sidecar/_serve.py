@@ -925,6 +925,7 @@ def serve(
         # thousands, which are held until it is judged. At that number they are walked
         # again and again while it is read, and soon count as lasting ones, which
         # brings on walks of all the server holds, and nothing is served meanwhile.
+        # The handler has all of it walked once for so many bytes judged.
         gc.set_threshold(100_000)
         anyio.run(_serve_all, servers, shim, handler, tls)
     except KeyboardInterrupt:

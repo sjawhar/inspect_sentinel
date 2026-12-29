@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import hashlib
 import hmac
 import json
@@ -220,6 +221,8 @@ MAX_RESULT_WAIT = 30.0
 _RESULT_POLL = 0.05
 
 _MAX_CONSECUTIVE_REJECTIONS = 3
+COLLECT_EVERY = 64_000_000
+"""How many bytes of requests and replies the handler judges before it has Python's garbage collector run in full. Python counts objects, and not their size, so a few calls of megabytes each, held by a few thousand objects, would not have it run."""
 
 _REPLACED = Refuse(400, "A later attempt at this sample replaced this one.")
 
@@ -744,6 +747,8 @@ class Handler:
         self._judged_now = JudgedNow(max_agent_calls)
         # the budget of each reply being judged, by the proxy's id for its exchange
         self._replies_judged: dict[str, Budget] = {}
+        # the bytes judged since the garbage collector last ran in full
+        self._judged_bytes = 0
         self._eval_results = eval_results
         # A sentinel's question goes to a person through an eval only if the eval is
         # sent results. An eval that isn't sent results is one the deployment doesn't
@@ -947,6 +952,13 @@ class Handler:
             UnregisteredSampleError: If the request names a sample that a task registered beforehand doesn't hold, or the handler's strictness refuses a request it can't place.
             JudgingTimeoutError: If the sentinel didn't finish within the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, the request is refused with a 504 instead.
         """
+        if self._judged_bytes >= COLLECT_EVERY:
+            # The sidecar's own code leaves no call in a reference cycle, which
+            # only the collector frees. A sentinel, or a library it uses, can:
+            # an exception kept where it was caught is one.
+            self._judged_bytes = 0
+            gc.collect()
+        self._judged_bytes += len(request.body)
         if not self._state.stops_kept():
             # A server that can't keep a stop takes no more calls: it might have
             # to stop them too.
@@ -1172,6 +1184,7 @@ class Handler:
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
             JudgingTimeoutError: If the sentinel didn't finish within what judging the request left of the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, which the provider's time counts against too, the reply is refused with a 504 instead.
         """
+        self._judged_bytes += len(reply.body)
         return self._told(await self._try_reply(reply, released))
 
     async def _try_reply(self, reply: Reply, released: bytes) -> Answer:
