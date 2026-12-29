@@ -229,20 +229,27 @@ async def test_what_was_read_of_a_request_goes_once_it_is_judged() -> None:
 
 
 @pytest.mark.anyio
-async def test_a_judged_request_leaves_nothing_for_the_garbage_collector() -> None:
-    # `serve` has the collector run seldom, and what only it can free holds the
-    # text of the request until then
+async def test_no_text_of_a_judged_request_waits_for_the_garbage_collector() -> None:
+    # `serve` has the collector run seldom, and what only it can free stays in
+    # memory until then
     handler = Handler(weather_rule())
-    requests = 20
-    threshold = gc.get_threshold()
     gc.collect()
-    gc.set_threshold(100_000)
+    gc.disable()
     try:
-        for n in range(requests):
+        for n in range(20):
             await handler.request(request(f"x{n}", then=ran("Oslo", f"{n} {_RESULT}")))
-        # how many objects nothing refers to but each other
-        left = gc.collect()
+        # keeps what it finds, rather than frees it
+        gc.set_debug(gc.DEBUG_SAVEALL)
+        gc.collect()
+        left = [
+            type(found)
+            for found in gc.garbage
+            for held in gc.get_referents(found)
+            if isinstance(held, str) and _RESULT in held
+        ]
     finally:
-        gc.set_threshold(*threshold)
+        gc.set_debug(0)
+        gc.garbage.clear()
+        gc.enable()
 
-    assert left < requests
+    assert left == []
