@@ -28,7 +28,7 @@ from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler
 from inspect_sentinel.sidecar._json_rpc import UNKNOWN_STREAM
 from inspect_sentinel.sidecar._proxy_endpoint import proxy_app
-from tests.sidecar._traffic import JSON, message, request, weather
+from tests.sidecar._traffic import JSON, first_call, message, request, weather
 
 SESSION = "x-agent-session"
 REPLY = message(weather("Paris"), weather("Tokyo", "toolu_2"))
@@ -319,6 +319,48 @@ async def test_a_server_that_goes_never_lets_a_stopped_reply_go(
         assert proxy.told[0] == "refuse"
 
 
+# --- a stop said after the judging clock ran out ---
+
+
+@protocol(portable=False)
+def stops_late(seconds: float) -> Protocol:
+    """End the run at Paris's call after `seconds`, by a judge that can't be cancelled, as one that works in a thread can't."""
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.arguments["location"] == "Paris":
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(seconds)
+            return Decision.terminate("lookup of Paris")
+        await anyio.sleep_forever()
+        raise AssertionError
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_stop_said_after_the_time_ran_out_is_a_refusal_and_not_an_error() -> (
+    None
+):
+    # LiteLLM lets a reply go that got an error, where it is set to fail open,
+    # and none that was refused
+    await first_call()
+    handler = Handler(stops_late(0.4), run_header=SESSION, judging_timeout=0.2)
+    app = proxy_app(handler)
+    proxy = Proxy(app=app)
+    async with app.router.lifespan_context(app):
+        assert await proxy.asks("x") == {"action": "pass", "release": "whole"}
+        await proxy.hands_over("x", REPLY)
+        with anyio.fail_after(10):
+            assert await proxy.polls() == ["refuse"]
+        assert await proxy.asks("y") == {
+            "action": "refuse",
+            "status": 400,
+            "message": ENDED,
+        }
+
+
 # --- the judging's own task, cancelled as nothing in the server cancels it ---
 
 
@@ -408,8 +450,10 @@ async def test_a_stop_holds_whenever_the_task_that_judges_is_cancelled(
             for _ in range(turn):
                 await anyio.lowlevel.checkpoint()
             stopped = bool(said)
-            judging.cancel()
+            cut_short = judging.cancel()
             await asyncio.wait({judging})
+            # it is told from the clock's, which a decided reply outlives
+            assert judging.cancelled() == cut_short
             told: list[str]
             with anyio.fail_after(10):
                 if method == "next_release":

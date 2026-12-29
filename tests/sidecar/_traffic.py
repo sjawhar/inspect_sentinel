@@ -411,6 +411,13 @@ def weather_rule(action: str = "reject", city: str = "Tokyo") -> Protocol:
     return decide
 
 
+async def first_call() -> None:
+    """Make a sidecar's first call, of a handler of its own. It loads what a sidecar reads calls with, which takes a while that a short `judging_timeout` would count."""
+    handler = Handler(weather_rule())
+    await handler.request(request("w"))
+    await handler.reply(reply(message(weather("Oslo")), id="w"))
+
+
 @monitor
 def asks_classifier() -> Monitor:
     """Ask the `classifier` endpoint about each request."""

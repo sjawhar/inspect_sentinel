@@ -3351,6 +3351,7 @@ class Handler:
         decisions: list[Decision | None] = []
         refusal: Refuse | None = None
         failure: BaseException | None = None
+        decided = False
 
         def read() -> None:
             # Read what the calls came to, as far as they are judged in the
@@ -3358,7 +3359,7 @@ class Handler:
             # nothing. So a stop ends the run as soon as it is decided, before
             # the judges of the later calls have stopped, and whatever cancels
             # this reply's judging from then on, by any means, finds it ended.
-            nonlocal refusal, failure
+            nonlocal refusal, failure, decided
             while unread:
                 this = unread[0]
                 this.may_ask.set()
@@ -3374,13 +3375,9 @@ class Handler:
                 failure = this.failure
                 _warn_of_failures(unread)
                 unread.clear()
-            # The reply is decided. The judges still running are stopped, and
-            # waited for as the group is left. A judging clock that runs out in
-            # that wait doesn't undo what was decided. One that ran out before is
-            # why the judging failed, and isn't kept from the group.
-            group.cancel_scope.shield = not isinstance(
-                failure, anyio.get_cancelled_exc_class()
-            )
+            # The reply is decided, unless a judge was cancelled first. The judges
+            # still running are stopped, and waited for as the group is left.
+            decided = not isinstance(failure, anyio.get_cancelled_exc_class())
             group.cancel_scope.cancel()
 
         async def judge(this: _CallJudging) -> None:
@@ -3400,11 +3397,20 @@ class Handler:
         recorded = len(records)
         try:
             with _judging_timed(held):
-                async with anyio.create_task_group() as group:
-                    # nothing is judged yet, so this lets the first call ask
-                    read()
-                    for this in judgings:
-                        group.start_soon(judge, this)
+                try:
+                    async with anyio.create_task_group() as group:
+                        # nothing is judged yet, so this lets the first call ask
+                        read()
+                        for this in judgings:
+                            group.start_soon(judge, this)
+                except anyio.get_cancelled_exc_class():
+                    # Every judge has stopped by now. A scope around the judging
+                    # was cancelled, as when the judging clock ran out. What was
+                    # decided holds all the same, even by a judge that can't be
+                    # cancelled and decided after it. A cancellation of the task
+                    # itself is no scope's, and is never kept from it.
+                    if not decided or anyio.current_effective_deadline() > -math.inf:
+                        raise
         finally:
             # they were kept as they were made, in whatever order the calls were
             # judged, so that an eval that asks meanwhile is told of them

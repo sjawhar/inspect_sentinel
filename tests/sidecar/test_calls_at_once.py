@@ -1,9 +1,10 @@
 """The tool calls of one reply are judged at once, and what the reply comes to is decided in the reply's order."""
 
 import asyncio
+import contextlib
 import logging
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextvars import ContextVar
 from typing import Any
 
@@ -35,11 +36,20 @@ from inspect_sentinel._types import Monitor, Protocol, ProtocolGroup
 from inspect_sentinel.sidecar import (
     Answer,
     Handler,
+    JudgingTimeoutError,
     Pass,
     Refuse,
+    Replace,
     SidecarHost,
 )
-from tests.sidecar._traffic import holding, message, reply, request, weather
+from tests.sidecar._traffic import (
+    first_call,
+    holding,
+    message,
+    reply,
+    request,
+    weather,
+)
 
 CITIES = ("Paris", "Tokyo", "Lima", "Oslo", "Cairo")
 BACKWARDS = tuple(reversed(CITIES))
@@ -289,6 +299,7 @@ def stops_beside_a_judge_slow_to_cancel(seconds: float) -> Protocol:
 async def test_a_stop_holds_though_the_time_runs_out_while_later_judges_are_stopped() -> (
     None
 ):
+    await first_call()
     handler = await holding(
         Handler(stops_beside_a_judge_slow_to_cancel(0.8), judging_timeout=0.4)
     )
@@ -302,6 +313,125 @@ async def test_a_stop_holds_though_the_time_runs_out_while_later_judges_are_stop
     assert answer == ended
     # the run has ended, so what its agent asks next is refused too
     assert await handler.request(request("y", sample="sample_123")) == ended
+
+
+@protocol(portable=False)
+def comes_to(**judges: Callable[[], Awaitable[Decision]]) -> Protocol:
+    """Decide each call as the judge of its city does."""
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        return await judges[str(step.call.arguments["location"])]()
+
+    return decide
+
+
+async def _at_once() -> Decision:
+    return Decision.reject("lookup", message="Not there.")
+
+
+async def _until_cancelled() -> Decision:
+    await anyio.sleep_forever()
+    raise AssertionError
+
+
+async def _slow_to_cancel() -> Decision:
+    try:
+        return await _until_cancelled()
+    finally:
+        with anyio.CancelScope(shield=True):
+            await anyio.sleep(0.4)
+
+
+def _uncancellable(decision: Decision) -> Callable[[], Awaitable[Decision]]:
+    # as a judge that works in a thread, which is done only after the clock
+    async def judge() -> Decision:
+        with anyio.CancelScope(shield=True):
+            await anyio.sleep(0.4)
+        return decision
+
+    return judge
+
+
+async def _answered_after_the_clock(
+    **judges: Callable[[], Awaitable[Decision]],
+) -> tuple[Answer, Answer]:
+    # the answer to a reply whose judging the clock cuts short, and to what its
+    # agent asks next
+    await first_call()
+    handler = await holding(Handler(comes_to(**judges), judging_timeout=0.2))
+    await handler.request(request(sample="sample_123"))
+    answer = await handler.reply(
+        reply(message(weather("Paris"), weather("Tokyo", "toolu_2")))
+    )
+    return answer, await handler.request(request("y", sample="sample_123"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tokyo",
+    [
+        _until_cancelled,
+        _slow_to_cancel,
+        _uncancellable(Decision.proceed()),
+        _uncancellable(Decision.terminate("lookup of Tokyo")),
+    ],
+    ids=["cancelled", "slow to cancel", "uncancellable", "a stop too"],
+)
+async def test_a_stop_holds_though_it_is_said_after_the_time_ran_out(
+    tokyo: Callable[[], Awaitable[Decision]],
+) -> None:
+    answer, after = await _answered_after_the_clock(
+        Paris=_uncancellable(Decision.terminate("lookup of Paris")), Tokyo=tokyo
+    )
+
+    ended = Refuse(400, "A sentinel ended this sample at the call to get_weather.")
+    assert (answer, after) == (ended, ended)
+
+
+@pytest.mark.anyio
+async def test_a_rejection_holds_though_the_last_call_is_judged_after_the_time_ran_out() -> (
+    None
+):
+    answer, after = await _answered_after_the_clock(
+        Paris=_at_once, Tokyo=_uncancellable(Decision.proceed())
+    )
+
+    assert isinstance(answer, Replace)
+    assert b"Paris" not in answer.body
+    assert b"Tokyo" in answer.body
+    assert not isinstance(after, Refuse)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tokyo",
+    [_slow_to_cancel, _uncancellable(Decision.terminate("lookup of Tokyo"))],
+    ids=["slow to cancel", "a later stop"],
+)
+async def test_a_reply_undecided_when_the_time_runs_out_is_not_judged(
+    tokyo: Callable[[], Awaitable[Decision]],
+) -> None:
+    # what a later call comes to doesn't count, as one at a time it wasn't judged
+    with pytest.raises(JudgingTimeoutError):
+        await _answered_after_the_clock(Paris=_until_cancelled, Tokyo=tokyo)
+
+
+@pytest.mark.anyio
+# trio's own cancellation can't be raised by a sentinel
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_a_reply_is_not_judged_in_time_whatever_cancellation_its_judge_ends_with() -> (
+    None
+):
+    async def ends_with_its_own() -> Decision:
+        with contextlib.suppress(asyncio.CancelledError):
+            await anyio.sleep_forever()
+        raise asyncio.CancelledError
+
+    # the clock's is what the reply comes to, which its caller tells from others
+    with pytest.raises(JudgingTimeoutError):
+        await _answered_after_the_clock(Paris=ends_with_its_own, Tokyo=_until_cancelled)
 
 
 @pytest.mark.anyio
