@@ -241,9 +241,10 @@ async def test_no_text_of_a_judged_request_waits_for_the_garbage_collector() -> 
         # keeps what it finds, rather than frees it
         gc.set_debug(gc.DEBUG_SAVEALL)
         gc.collect()
+        garbage: list[object] = gc.garbage
         left = [
             type(found)
-            for found in gc.garbage
+            for found in garbage
             for held in gc.get_referents(found)
             if isinstance(held, str) and _RESULT in held
         ]
