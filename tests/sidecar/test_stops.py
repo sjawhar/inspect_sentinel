@@ -19,8 +19,10 @@ import anyio
 import httpx
 import pytest
 
+from inspect_sentinel import human, sequential
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
+from inspect_sentinel._host import HumanAnswer, HumanQuestion
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Protocol
@@ -226,6 +228,24 @@ async def test_a_conversation_is_stopped_though_its_server_forgot_its_turns(
         assert await one.request(request("e", "Something else")) == Pass()
 
 
+@pytest.mark.anyio
+async def test_a_conversation_is_stopped_though_its_client_left_out_the_models_turn(
+    tmp_path: Path,
+) -> None:
+    # nothing names it, and no request of it holds a turn of the model's, so only
+    # what the server passed on shows that it goes on
+    server = _server(tmp_path)
+    assert await server.request(request("a")) == Pass()
+    assert await server.reply(reply(message(weather("Oslo")), id="a")) == Pass()
+    goes_on = [{"role": "user", "content": "Are you there?"}]
+    assert await server.request(request("b", then=goes_on)) == Pass()
+    assert await server.reply(reply(message(weather("Tokyo")), id="b")) == _ENDED
+
+    for one in (server, _server(tmp_path)):
+        assert await one.request(request("c", then=goes_on)) == _ENDED
+        assert await one.request(request("d", "Something else")) == Pass()
+
+
 @protocol
 def ends_once_let_go(asked: anyio.Event, let_go: anyio.Event) -> Protocol:
     async def decide(
@@ -239,9 +259,10 @@ def ends_once_let_go(asked: anyio.Event, let_go: anyio.Event) -> Protocol:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("asks", [False, True], ids=["asks nothing", "asks again"])
 @pytest.mark.parametrize("kept", [False, True], ids=["in memory", "in a folder"])
-async def test_a_stop_holds_for_the_run_that_expiry_put_in_its_runs_place(
-    kept: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_stop_holds_though_its_run_expired_while_it_was_judged(
+    kept: bool, asks: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = _clock(monkeypatch)
     asked, let_go = anyio.Event(), anyio.Event()
@@ -259,14 +280,93 @@ async def test_a_stop_holds_for_the_run_that_expiry_put_in_its_runs_place(
     async with anyio.create_task_group() as group:
         group.start_soon(judged)
         await asked.wait()
-        # it is judged for longer than a session is kept, as by a person, and
-        # the session asks again meanwhile
+        # it is judged for longer than a session is kept, as by a person
         now[0] += 2 * 24 * 60 * 60
-        assert await _ask(server, "session-1", "y") == Pass()
+        if asks:
+            assert await _ask(server, "session-1", "y") == Pass()
         let_go.set()
 
     assert told == [_ENDED]
     assert await _ask(server, "session-1", "z") == _ENDED
+
+
+@pytest.mark.anyio
+async def test_a_stop_reopens_no_sample_that_its_eval_ended() -> None:
+    # the eval scores the sample while its last reply is still judged
+    asked, let_go = anyio.Event(), anyio.Event()
+    server = await holding(Handler(ends_once_let_go(asked, let_go), eval_results=False))
+
+    async def judged() -> None:
+        assert await server.reply(reply(message(weather("Tokyo")))) == _SAMPLE_ENDED
+
+    await server.request(request(sample="sample-1"))
+    async with anyio.create_task_group() as group:
+        group.start_soon(judged)
+        await asked.wait()
+        assert await server.end_sample("sample-1", "eval_789") == "ended"
+        let_go.set()
+
+    later = inspect_headers(
+        sample_uuid="sample-1", attempt="attempt_2", attempt_number=2
+    )
+    refused = Refuse(400, "This sample has ended.")
+    assert await server.request(replace(request("c"), headers=later)) == refused
+
+
+@protocol
+def ends_at_tokyo_once_let_go(let_go: dict[str, anyio.Event]) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        location = step.call.arguments["location"]
+        await let_go[location].wait()
+        if location == "Tokyo":
+            return Decision.terminate("No.")
+        return Decision.escalate("A person checks it.")
+
+    return decide
+
+
+async def asks_nobody(question: HumanQuestion) -> HumanAnswer:
+    """A team's review tool that no question may reach."""
+    raise AssertionError(question)
+
+
+@pytest.mark.anyio
+async def test_no_person_is_asked_for_a_session_stopped_after_its_run_expired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # two calls of the session are judged for longer than a session is kept. One
+    # is stopped, and then the other gets to the team's review tool
+    now = _clock(monkeypatch)
+    let_go = {"Oslo": anyio.Event(), "Tokyo": anyio.Event()}
+    server = Handler(
+        sequential(
+            [
+                ends_at_tokyo_once_let_go(let_go),
+                human(stages=["tool_call"], channel=asks_nobody),
+            ]
+        ),
+        run_header=_SESSION,
+    )
+    told: dict[str, Answer] = {}
+
+    async def judged(location: str) -> None:
+        told[location] = await server.reply(
+            reply(message(weather(location)), id=location)
+        )
+
+    async with anyio.create_task_group() as group:
+        for location in let_go:
+            await _ask(server, "session-1", location)
+            group.start_soon(judged, location)
+        await anyio.wait_all_tasks_blocked()
+        now[0] += 2 * 24 * 60 * 60
+        for location in ("Tokyo", "Oslo"):
+            let_go[location].set()
+            await anyio.wait_all_tasks_blocked()
+
+    assert told == {"Tokyo": _ENDED, "Oslo": _ENDED}
 
 
 @pytest.mark.anyio

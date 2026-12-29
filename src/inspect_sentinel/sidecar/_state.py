@@ -1041,6 +1041,9 @@ class MemoryState:
         if self._stops_folder is not None:
             self._stops.setdefault(stop.run, []).append(stop)
             self._stops_folder.keep(stop)
+        elif run is None and self._ended.peek(stop.run) is None:
+            # the run expired while it was judged
+            self._runs.put(stop.run, _run_of([stop]))
 
     def stops_kept(self) -> bool:
         return self._stops_folder is None or self._stops_folder.kept()
