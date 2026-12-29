@@ -75,7 +75,6 @@ from ._history import (
     not_sent_before,
     record_sent,
     record_sent_to,
-    sent_keys,
     with_sent_ids,
 )
 from ._host import (
@@ -100,6 +99,7 @@ from ._inspect_client import (
     redacted,
     signed_sample,
 )
+from ._json import forget_shared
 from ._load import (
     JUDGING_TIMEOUT,
     MAX_AGENT_CALLS,
@@ -1005,6 +1005,8 @@ class Handler:
                 return _clients_time_ran_out(ex)
             finally:
                 self._judged_now.end(budget)
+                # its readers are done with it, and it can be large
+                forget_shared()
 
         async def judge_request() -> Answer:
             nonlocal ended
@@ -2744,12 +2746,16 @@ class Handler:
         # that do: a run's key is shared by conversations that open alike. A
         # client that was handed a rejected turn, as an Inspect eval is in the
         # judgment it asked for, may already have put it back itself.
-        holds = {_digest(as_sent(message)) for message in messages}
         continued = [
             rejected
             for rejected in conversation.rejected
             if rejected.sent < len(marks) and marks[rejected.sent] == rejected.mark
         ]
+        holds = (
+            {_digest(as_sent(message)) for message in messages}
+            if continued
+            else frozenset[str]()
+        )
         told = {
             rejected.sent: turns
             for rejected in continued
@@ -2796,13 +2802,17 @@ class Handler:
         # under the id it had then, as in Inspect's own process
         body = amended.body if amended.body is not None else request.body
         messages = with_sent_ids(conversation, messages, body)
+        # by the keys it found them by, which leave out the ids it gave them
+        message_keys = tuple(conversation.shown[-1].keys)
 
         # the last entry in digests, for a run no eval names, so that a run
         # ended at this request remembers it without keeping what it holds
         digests = (
             []
             if named or by_header is not None
-            else entry_digests(request.provider, request.body, request.format)
+            else entry_digests(
+                request.provider, request.body, request.format, last=True
+            )
         )
         last = digests[-1] if digests else None
         held = Held(
@@ -2824,7 +2834,7 @@ class Handler:
             last=last,
             request=None if named or by_header is not None else request,
             binding=binding,
-            message_keys=sent_keys(messages, body),
+            message_keys=message_keys,
             where=where,
             tried=tried,
             asked=request.format,

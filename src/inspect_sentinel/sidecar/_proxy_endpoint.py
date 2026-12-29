@@ -18,6 +18,7 @@ from starlette.routing import Route
 from ._exchange import MAX_BODY_BYTES, Answer, Pass, Refuse, Reply, Request
 from ._handler import Handler, JudgingTimeoutError
 from ._http import health_route, read_within
+from ._json import share
 from ._json_rpc import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -361,13 +362,16 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
 
 
 def _request(given: JudgeRequestParams) -> Request:
+    body = json.dumps(given.body).encode()
+    # read already, as part of the call, so it isn't read again to be judged
+    share(body, given.body)
     return Request(
         id=given.id,
         provider=given.provider,
         format=given.format,
         model=given.model,
         user=given.user,
-        body=json.dumps(given.body).encode(),
+        body=body,
         headers={name.lower(): value for name, value in given.headers.items()},
         proxy_call_id=given.proxy_call_id,
         sdk_headers={name.lower(): value for name, value in given.sdk_headers.items()},

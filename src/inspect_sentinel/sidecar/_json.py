@@ -59,6 +59,41 @@ def read_json(
     return value
 
 
+_shared: tuple[bytes, object] | None = None
+# The body `read_shared` read last, and what it holds. One body at a time: what
+# reads a request to judge it reads it whole several times over, one reader after
+# another, and a conversation can be hundreds of kilobytes long.
+
+
+def read_shared(body: bytes) -> object:
+    """What `read_json` reads of a body, read once for every caller that asks for the same body in turn.
+
+    The callers are handed one object between them, so none may write into it.
+
+    Raises:
+        TooDeepError: If it nests deeper than `MAX_DEPTH`.
+        ValueError: If it is not JSON, or is bytes that are not UTF-8.
+    """
+    held = _shared
+    if held is not None and held[0] == body:
+        return held[1]
+    value = read_json(body)
+    share(body, value)
+    return value
+
+
+def share(body: bytes, value: object) -> None:
+    """Have `read_shared` give `value` for a body that was written from it, so it isn't read again."""
+    global _shared
+    _shared = (body, value)
+
+
+def forget_shared() -> None:
+    """Let go of the body that was read last."""
+    global _shared
+    _shared = None
+
+
 class RepeatedKeyError(ValueError):
     """JSON with an object that gives one key twice."""
 

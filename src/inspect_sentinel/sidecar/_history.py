@@ -12,7 +12,7 @@ from typing import Any, cast
 
 from inspect_ai.model import ChatMessage
 
-from ._json import read_json
+from ._json import read_shared
 from ._state import Conversation, Sent
 from ._unread import beside, of_conversation
 
@@ -251,7 +251,7 @@ def _strings(body: bytes) -> frozenset[str]:
                 collect(item)
 
     try:
-        collect(read_json(body))
+        collect(read_shared(body))
     except ValueError:
         pass
     return frozenset(found)

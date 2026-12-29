@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import json
@@ -39,7 +40,14 @@ from ._carried import (
     GOOGLE_REQUEST,
     RESPONSES_REQUEST,
 )
-from ._json import ARGUMENTS_DEPTH, MAX_DEPTH, TooDeepError, deeper_than, read_json
+from ._json import (
+    ARGUMENTS_DEPTH,
+    MAX_DEPTH,
+    TooDeepError,
+    deeper_than,
+    read_json,
+    read_shared,
+)
 from ._unread import UNPARSED, Known, as_sent, with_unread_input
 
 Format: TypeAlias = Literal[
@@ -140,7 +148,7 @@ async def read_opening(
     """
     from ._inspect_ai import noting
 
-    request = json_object(body, "request")
+    request = json_object(body, "request", shared=True)
     api = _api(provider, request, format)
     opening: list[Any] = []
     user = False
@@ -154,7 +162,8 @@ async def read_opening(
             opening.append(entry)
             user = user or role == "user"
     with noting():
-        return await api.read(request | {api.conversation: opening})
+        # a converter can write into what it reads, so it is given its own copy
+        return await api.read(copy.deepcopy(request | {api.conversation: opening}))
 
 
 async def read_reply(
@@ -335,8 +344,18 @@ def offered(provider: str, body: bytes, format: Format | None = None) -> Offered
     """
     from ._inspect_ai import noting
 
-    request = json_object(body, "request")
+    request = json_object(body, "request", shared=True)
     api = _api(provider, request, format)
+    # a converter can write into what it reads, so it is given its own copy: of the
+    # conversation, only the entries that offer tools, as the Responses API's can
+    entries: object = request.get(api.conversation)
+    offering: list[object] = [
+        entry
+        for entry in cast("list[object]", entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict)
+        and cast("dict[str, Any]", entry).get("type") == "additional_tools"
+    ]
+    request = copy.deepcopy({**request, api.conversation: offering})
     try:
         with noting():
             tools, tool_choice, config = api.offered(request)
@@ -509,6 +528,9 @@ async def amend_request(
     """
     from ._inspect_ai import noting
 
+    if not inserted and not edited:
+        # as for nearly every request, so its body isn't read for nothing
+        return Amended(None, frozenset())
     request = json_object(body, "request")
     api = _api(provider, request, format)
     entries = _conversation(request, api)
@@ -891,7 +913,7 @@ def request_format(provider: str, body: bytes, format: Format | None = None) -> 
     Raises:
         UnreadableError: If there is no reader for it.
     """
-    return _request_format(provider, json_object(body, "request"), format)
+    return _request_format(provider, json_object(body, "request", shared=True), format)
 
 
 def request_stream(body: bytes, format: Format | None = None) -> bool | None:
@@ -903,7 +925,7 @@ def request_stream(body: bytes, format: Format | None = None) -> bool | None:
     Raises:
         UnreadableError: If the body is not a JSON object.
     """
-    stream: object = json_object(body, "request").get("stream")
+    stream: object = json_object(body, "request", shared=True).get("stream")
     if format in GOOGLE_FORMATS:
         return format == "google-stream-generate-content"
     if format in COUNT_FORMATS:
@@ -921,7 +943,7 @@ def call_texts(
 
     inspect_ai's Chat Completions reader merges a turn some scaffolds split, assistant(calls) -> tool -> assistant(text), moving the later text into the turn that made the calls. What the model said with a call is then its own words as the client wrote them, so a summary that follows a result doesn't make the result new. Other formats are read as written, and have nothing here.
     """
-    request = json_object(body, "request")
+    request = json_object(body, "request", shared=True)
     if _request_format(provider, request, format) != "openai-chat":
         return {}
     said: dict[str, str] = {}
@@ -953,7 +975,7 @@ def request_marks(
     Returns:
         One mark for each count of entries from none to all of them, so one more mark than there are entries.
     """
-    request = json_object(body, "request")
+    request = json_object(body, "request", shared=True)
     api = _api(provider, request, format)
     running = hashlib.sha256()
     marks = [running.hexdigest()]
@@ -974,17 +996,18 @@ class EntryDigest(NamedTuple):
 
 
 def entry_digests(
-    provider: str, body: bytes, format: Format | None = None
+    provider: str, body: bytes, format: Format | None = None, *, last: bool = False
 ) -> list[EntryDigest | None]:
     """A digest of each entry of a request's conversation, as its mark is taken of it.
 
     Returns:
-        One for each entry, or None for an entry that isn't an object or whose content isn't a list of blocks, which nothing is added to.
+        One for each entry, or for the last alone where `last` is set, or None for an entry that isn't an object or whose content isn't a list of blocks, which nothing is added to.
     """
-    request = json_object(body, "request")
+    request = json_object(body, "request", shared=True)
     api = _api(provider, request, format)
     digests: list[EntryDigest | None] = []
-    for entry in _conversation(request, api):
+    entries = _conversation(request, api)
+    for entry in entries[-1:] if last else entries:
         settled = api.settled(entry)
         if not isinstance(settled, dict):
             digests.append(None)
@@ -1100,9 +1123,10 @@ def _blocks(value: object) -> list[dict[str, Any]]:
     return [cast("dict[str, Any]", item) for item in items if isinstance(item, dict)]
 
 
-def json_object(body: bytes, what: str) -> dict[str, Any]:
+def json_object(body: bytes, what: str, *, shared: bool = False) -> dict[str, Any]:
+    # `shared` is for a caller that writes nothing into what it is given
     try:
-        parsed: object = read_json(body)
+        parsed: object = read_shared(body) if shared else read_json(body)
     except TooDeepError as ex:
         raise UnreadableError(f"The {what} body is {ex}.") from ex
     except ValueError as ex:
