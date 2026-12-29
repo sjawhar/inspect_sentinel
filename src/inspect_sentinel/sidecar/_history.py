@@ -239,21 +239,21 @@ def _strings(body: bytes) -> frozenset[str]:
     # every string the request holds, read once, as an id is told carried by
     # being one of them, however the body escapes it
     found: set[str] = set()
-
-    def collect(value: object) -> None:
+    try:
+        left: list[object] = [read_shared(body)]
+    except ValueError:
+        return frozenset()
+    # A list of what is left, and not a function that calls itself: one defined
+    # here refers to itself, so that what it found, all the request's text, would
+    # stay in memory until the garbage collector runs.
+    while left:
+        value = left.pop()
         if isinstance(value, str):
             found.add(value)
         elif isinstance(value, dict):
-            for item in cast("dict[str, object]", value).values():
-                collect(item)
+            left.extend(cast("dict[str, object]", value).values())
         elif isinstance(value, list):
-            for item in cast("list[object]", value):
-                collect(item)
-
-    try:
-        collect(read_shared(body))
-    except ValueError:
-        pass
+            left.extend(cast("list[object]", value))
     return frozenset(found)
 
 

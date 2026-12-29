@@ -1,11 +1,18 @@
 """A request's body is read once for all that judge it, and none of them changes it for the next."""
 
+import gc
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 import pytest
 
+from inspect_sentinel._context import Context
+from inspect_sentinel._decorators import protocol
+from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._step import BeforeGenerate
+from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, _history, _json, _wire
 from inspect_sentinel.sidecar._json import read_shared
 from inspect_sentinel.sidecar._proxy_endpoint import PATH, proxy_app
@@ -20,9 +27,10 @@ from tests.sidecar._traffic import (
 
 _RESULT = "Rain, as the tool said."
 
+# with a default, which inspect_ai's reader puts in the tool as it finds it
 _WEATHER: dict[str, Any] = {
     "type": "object",
-    "properties": {"location": {"type": "string"}},
+    "properties": {"location": {"type": "object", "default": {"city": "Oslo"}}},
 }
 
 # A provider's own search, without the id that a client may leave out: inspect_ai's
@@ -116,10 +124,10 @@ _REQUESTS: dict[str, tuple[str, str, dict[str, Any]]] = {
 }
 
 
-async def _judge(api: str) -> None:
+async def _judge(api: str, sentinel: Protocol) -> None:
     # as a proxy hands it over, to a sidecar that passes it on
     provider, format, body = _REQUESTS[api]
-    app = proxy_app(Handler(weather_rule()))
+    app = proxy_app(Handler(sentinel))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
     ) as client:
@@ -160,17 +168,32 @@ async def test_a_request_is_parsed_twice_however_many_read_it(
 
     monkeypatch.setattr(json, "loads", counted)
 
-    await _judge(api)
+    await _judge(api, weather_rule())
 
     # as part of the proxy's call, and once more for inspect_ai's converters,
     # which can write into what they read
     assert len(parsed) == 2
 
 
+@protocol
+def changes_its_tools() -> Protocol:
+    """Write into the tools that it is shown, which are its own to change."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        for tool in step.tools:
+            tool.parameters.properties["location"].default["city"] = "Tokyo"
+        return Decision.proceed()
+
+    return decide
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("api", _REQUESTS)
-async def test_no_reader_of_a_request_changes_it_for_the_next(
-    api: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("sentinel", [weather_rule, changes_its_tools])
+async def test_nothing_changes_a_request_for_its_next_reader(
+    sentinel: Callable[[], Protocol], api: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     read: list[tuple[bytes, object]] = []
 
@@ -182,7 +205,7 @@ async def test_no_reader_of_a_request_changes_it_for_the_next(
     for reader in (_wire, _history):
         monkeypatch.setattr(reader, "read_shared", noted)
 
-    await _judge(api)
+    await _judge(api, sentinel())
 
     assert len(read) > 1
     for body, value in read:
@@ -203,3 +226,23 @@ async def test_what_was_read_of_a_request_goes_once_it_is_judged() -> None:
     await Handler(weather_rule()).request(request())
 
     assert _json._shared is None
+
+
+@pytest.mark.anyio
+async def test_a_judged_request_leaves_nothing_for_the_garbage_collector() -> None:
+    # `serve` has the collector run seldom, and what only it can free holds the
+    # text of the request until then
+    handler = Handler(weather_rule())
+    requests = 20
+    threshold = gc.get_threshold()
+    gc.collect()
+    gc.set_threshold(100_000)
+    try:
+        for n in range(requests):
+            await handler.request(request(f"x{n}", then=ran("Oslo", f"{n} {_RESULT}")))
+        # how many objects nothing refers to but each other
+        left = gc.collect()
+    finally:
+        gc.set_threshold(*threshold)
+
+    assert left < requests
