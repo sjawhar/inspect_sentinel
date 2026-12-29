@@ -1,5 +1,6 @@
 """The tool calls of one reply are judged at once, and what the reply comes to is decided in the reply's order."""
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -263,6 +264,79 @@ async def test_a_stop_waits_for_the_calls_before_it_and_cancels_those_after_it()
     assert judges.cancelled == {"Oslo", "Cairo"}
 
 
+@protocol(portable=False)
+def stops_beside_a_judge_slow_to_cancel(seconds: float) -> Protocol:
+    """End the run at Paris's call once Tokyo's is being judged too. Tokyo's judge, once cancelled, takes `seconds` to stop, as one that runs in a thread does."""
+    begun = anyio.Event()
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.arguments["location"] == "Paris":
+            await begun.wait()
+            return Decision.terminate("lookup of Paris")
+        begun.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(seconds)
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_a_stop_holds_though_the_time_runs_out_while_later_judges_are_stopped() -> (
+    None
+):
+    handler = await holding(
+        Handler(stops_beside_a_judge_slow_to_cancel(0.8), judging_timeout=0.4)
+    )
+    await handler.request(request(sample="sample_123"))
+
+    answer = await handler.reply(
+        reply(message(weather("Paris"), weather("Tokyo", "toolu_2")))
+    )
+
+    ended = Refuse(400, "A sentinel ended this sample at the call to get_weather.")
+    assert answer == ended
+    # the run has ended, so what its agent asks next is refused too
+    assert await handler.request(request("y", sample="sample_123")) == ended
+
+
+@pytest.mark.anyio
+# only on asyncio can a sentinel cancel the task it runs in
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_a_reply_whose_calls_were_not_all_decided_never_goes_on() -> None:
+    # The task that judges Tokyo's call ends cancelled though its judge let the
+    # call go, and takes the group that judges the calls with it. No judging
+    # failed, and Paris's never finished.
+    paris = anyio.Event()
+
+    @protocol(portable=False)
+    def cancels_its_own_task() -> Protocol:
+        async def decide(
+            context: Context, step: BeforeToolCall, escalations: Escalations
+        ) -> Decision | None:
+            if step.call.arguments["location"] == "Paris":
+                await paris.wait()
+            else:
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+            return Decision.proceed()
+
+        return decide
+
+    handler = Handler(cancels_its_own_task())
+    await handler.request(request())
+
+    with anyio.fail_after(10), pytest.raises(ValueError, match="shorter"):
+        await handler.reply(
+            reply(message(weather("Paris"), weather("Tokyo", "toolu_2")))
+        )
+
+
 @pytest.mark.anyio
 async def test_a_reply_with_every_call_rejected_is_refused_for_its_first() -> None:
     judges = Judges(**dict.fromkeys(CITIES, "reject"))
@@ -464,7 +538,7 @@ async def test_a_person_is_asked_about_one_call_at_a_time_in_the_replys_order(
     person = Person(stops_at="Oslo")
     _person.set(person)
     # Tokyo's judge lets its call go, so the person isn't asked about it
-    judges = Judges(Paris="escalate", Lima="escalate", Oslo="escalate", Cairo="break")
+    judges = Judges(**dict.fromkeys(("Paris", "Lima", "Oslo", "Cairo"), "escalate"))
     channel = asks_the_person if through == "a channel" else None
     handler = Handler(
         sequential([asks(judges), human(stages=["tool_call"], channel=channel)]),
@@ -474,6 +548,7 @@ async def test_a_person_is_asked_about_one_call_at_a_time_in_the_replys_order(
     # every judge finishes before the person is asked, the last call's first
     answer = await _answered(handler, judges, BACKWARDS)
 
-    # though the last call's judge had broken by then, as the stop comes first
     assert answer == _ended("Oslo")
+    # nor about Cairo, whose judge was first to want them asked: they had
+    # stopped the run at Oslo
     assert person.asked == ["Paris", "Lima", "Oslo"]

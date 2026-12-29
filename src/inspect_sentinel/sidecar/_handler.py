@@ -3365,15 +3365,22 @@ class Handler:
                         group.start_soon(judge, this)
                     for position, this in enumerate(judgings, 1):
                         this.may_ask.set()
-                        await this.done.wait()
+                        # not awaited where it is set, since a wait is where the
+                        # judging clock can cut in before the call is read
+                        if not this.done.is_set():
+                            await this.done.wait()
                         if this.judged is not None:
                             held.exchange.judged.append(this.judged)
                             decisions.append(this.judged.decision)
                         if this.judged is None or _ends(this.judged.decision):
                             failure = this.failure
                             _warn_of_failures(judgings[position:])
-                            group.cancel_scope.cancel()
                             break
+                    # The reply is decided. The judges still running are stopped,
+                    # and waited for as the group is left. The judging clock may
+                    # run out in that wait, and doesn't undo what was decided.
+                    group.cancel_scope.shield = True
+                    group.cancel_scope.cancel()
         finally:
             # they were kept as they were made, in whatever order the calls were
             # judged, so that an eval that asks meanwhile is told of them
