@@ -151,7 +151,7 @@ Under `fail_closed`, before the server lets a request or reply go on, it waits u
 -   **The proxy** gets no answer that lets a call go on, so it refuses the call, unless LiteLLM's `unreachable_fallback` is `fail_open` (see [Under `fail_closed`](proxies.qmd#under-fail-closed)).
 -   **An eval** gets the error `unlogged` whenever it asks the server about its calls, and its samples fail as they would if the server had gone away.
 -   **The server still sends refusals**: a rejection, the end of a sample, or the refusal of a request whose signature can't be checked. A refusal lets nothing through, so it doesn't need to wait for the log.
--   **The health check answers 503**, so that whatever manages the server restarts it. Restarting is the only way to recover. The restarted server begins a new log, and its state starts afresh.
+-   **The health check answers 503**, so that whatever manages the server restarts it. Restarting is the only way to recover. The restarted server begins a new log, and its state starts afresh, except for the [stops it keeps](server.qmd#stops) in a folder.
 
 `fail_closed` needs `stream_release: whole`, the default. Under `stream_release: early`, text reaches the client before its entries are written, so a server configured with both `fail_closed` and `stream_release: early` doesn't start.
 

@@ -235,6 +235,7 @@ _PASSED_ON: list[tuple[list[str], str, Any]] = [
         ("monitor=mockllm/model", "grader=mockllm/model"),
     ),
     (["--generate-config", "generate.yaml"], "generate_config", "generate.yaml"),
+    (["--stops-folder", "stops"], "stops_folder", "stops"),
     (["--tasks-folder", "tasks"], "tasks_folder", "tasks"),
     (["--host", "0.0.0.0"], "host", "0.0.0.0"),
     (["--port", "9000"], "port", 9000),
@@ -607,6 +608,7 @@ server:
   max_task_registrations: 5
   timestamp_window: 60
   review_timeout: 120
+  stops_folder: stops
   envoy:
     port: 9001
     headers: [x-team]
@@ -635,8 +637,9 @@ def test_the_server_stanza_sets_what_the_options_would(tmp_path: Path) -> None:
     assert arguments["timestamp_window"] == 60
     assert arguments["review_timeout"] == 120
     assert (arguments["envoy_port"], arguments["envoy_header"]) == (9001, ("x-team",))
-    # the tasks folder is found beside the configuration file
+    # the folders are found beside the configuration file
     assert arguments["tasks_folder"] == str(tmp_path.resolve() / "tasks")
+    assert arguments["stops_folder"] == str(tmp_path.resolve() / "stops")
     # the sentinel is built from the file's sentinel, which the core reads
     assert arguments["sentinel"] == {"name": "no_tokyo"}
 

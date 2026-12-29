@@ -446,7 +446,7 @@ The design is in `sidecar.md`, section 10, and the docs have a page for operator
 Not in this PR:
 
 - **The proxy's own log of requests and replies.** It is the proxy's feature, and the operator turns it on. The docs page says to keep it, and how an entry is matched to it. LiteLLM keeps requests and replies in its spend logs when told to. Envoy keeps none as configured: the configuration the sidecar writes for Envoy has no access log, which the docs say to add for matching, and Envoy's default access-log format has no bodies. Keeping the traffic behind Envoy is not planned yet; it would be a logging service of Envoy's, or the sidecar writing bodies to storage of their own, such as S3, with each entry naming where.
-- **Reading the log back into the sidecar after a restart.** The log is a record. The sidecar's working state is [shared and durable state](#follow-up-shared-and-durable-state).
+- **Reading the log back into the sidecar after a restart.** The log is a record. The sidecar's working state is [shared and durable state](#follow-up-shared-and-durable-state). Stops are kept in a folder of their own (`--stops-folder`), and not read from the log.
 
 Follow-ups:
 
@@ -504,7 +504,7 @@ Operators watch a sidecar in the tools they already run, such as Datadog, Grafan
 
 ## Follow-up: shared and durable state
 
-Repository: `inspect_sentinel`, with deployment configuration and Inspect lifecycle handling where needed. Deliver before running more than one sidecar worker or promising that a run's state survives a restart. The initial deployment remains one process, with no promise of restart continuity.
+Repository: `inspect_sentinel`, with deployment configuration and Inspect lifecycle handling where needed. Deliver before running more than one sidecar worker or promising that a run's state survives a restart. The initial deployment remains one process, with no promise of restart continuity, except that a run a sentinel ended stays ended where the operator gives a `--stops-folder` ([sidecar.md](sidecar.md), "Stops outlast a restart"). Several servers can share that folder, if each session's requests all go to one of them.
 
 - Define and implement shared state and the coordination it needs: run termination, the sentinel's store and tallies, conversation amendments and judged results, registered facts, held exchanges, and request results must remain consistent when successive calls reach different workers.
 - Define persistence, recovery and unavailable-state behavior before allowing a run to continue after restart. Losing state must not silently turn a previously ended run into a fresh one. Coordinate terminal-state retention and credential expiry with [step 15](#step-15-trusted-run-identity-and-termination-scopes).

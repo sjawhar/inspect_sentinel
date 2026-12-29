@@ -39,6 +39,7 @@ from ._registration import MAX_TASK_EXPIRY, MAX_TASK_REGISTRATIONS, read_tasks_f
 from ._reply_stream import KEEPALIVE_SECONDS
 from ._sign import TIMESTAMP_WINDOW
 from ._state import RUN_EXPIRY, MemoryState
+from ._stops import StopsFolder
 from ._tls import ServerTls, read_tls
 
 
@@ -112,6 +113,11 @@ _ENDPOINTS = "inspect_sentinel.endpoints"
     type=click.Choice(["fail_open", "fail_closed"]),
     default="fail_open",
     help="Carry on (fail_open) or go out of service (fail_closed) once a record log entry can't be written.",
+)
+@click.option(
+    "--stops-folder",
+    metavar="FOLDER",
+    help="A folder to keep in files that a sentinel ended a session or sample, so that it stays ended after a restart. The folder must exist, and every server on the machine can share it.",
 )
 @click.option(
     "--tasks-folder",
@@ -285,6 +291,7 @@ def serve_command(
     reject_status: int,
     record_log: Literal["stdout"] | None,
     record_log_fallback: Literal["fail_open", "fail_closed"],
+    stops_folder: str | None,
     tasks_folder: str | None,
     eval_port: int | None,
     health_port: int | None,
@@ -385,6 +392,7 @@ def serve_command(
         timestamp_window=timestamp_window,
         run_header=agent_session_header,
         run_expiry=sample_expiry,
+        stops_folder=stops_folder,
         record_log=record_log,
         record_log_fallback=record_log_fallback,
         record_log_stream=entries,
@@ -481,6 +489,8 @@ class ServerSettings(BaseModel):
     sample_expiry: float | None = None
     # the old name of `sample_expiry`, for one release
     run_expiry: float | None = None
+    stops_folder: str | None = None
+    """The folder that stops are kept in, `--stops-folder`, beside the configuration file unless its path is absolute."""
     timestamp_window: float | None = None
     review_timeout: float | None = None
     agent_session_header: str | None = None
@@ -512,6 +522,8 @@ def _option_defaults(settings: ServerSettings, base: Path) -> dict[str, Any]:
     for name, value in tls.items():
         # a file the stanza names is found beside the configuration file
         given[f"tls_{name}"] = value if name == "post_quantum" else str(base / value)
+    if "stops_folder" in given:
+        given["stops_folder"] = str(base / given["stops_folder"])
     return given
 
 
@@ -629,6 +641,7 @@ def handler_from_options(
     timestamp_window: float = TIMESTAMP_WINDOW,
     run_header: str | None = None,
     run_expiry: float = RUN_EXPIRY,
+    stops_folder: str | None = None,
     record_log: Literal["stdout"] | None = None,
     record_log_fallback: Literal["fail_open", "fail_closed"] = "fail_open",
     record_log_stream: TextIO | None = None,
@@ -656,13 +669,15 @@ def handler_from_options(
         timestamp_window: How far an eval's timestamp may be from the sidecar's clock.
         run_header: A request header whose value names the run, or None.
         run_expiry: How long a run's state is kept once no request names it.
+        stops_folder: A folder that the runs a sentinel ended are kept in, for good, or None to keep each only for `run_expiry`, in memory.
         record_log: Where the record log is written, or None for none.
         record_log_fallback: What happens once an entry can't be written.
         record_log_stream: Where a record log on standard output is written, as `reserve_standard_output` gives it. The process's standard output, as it is at each write, if None.
         endpoints: The endpoints a monitor may call with `Host.fetch`, by name, as the `server` stanza's `endpoints` gives them, or None for none.
 
     Raises:
-        ValueError: If a `--model-role` is not `ROLE=MODEL` or `ROLE={model: MODEL, ...}`, a setting for a judge model is not one the sidecar takes, two roles give one connection pool different settings, an endpoint can't be called, as when an environment variable it names is not set, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
+        OSError: If the stops folder can't be read or written, or a file in it can't be read.
+        ValueError: If a file in the stops folder holds what isn't a stop, a `--model-role` is not `ROLE=MODEL` or `ROLE={model: MODEL, ...}`, a setting for a judge model is not one the sidecar takes, two roles give one connection pool different settings, an endpoint can't be called, as when an environment variable it names is not set, the sentinel configuration or a tasks file is invalid, or the sentinel holds a monitor or protocol declared `portable=False`.
     """
     roles: dict[str, str | ModelConfig] = {}
     for role in model_role:
@@ -693,7 +708,10 @@ def handler_from_options(
             else None,
             endpoints=endpoints,
         ),
-        state=MemoryState(expiry=run_expiry),
+        state=MemoryState(
+            run_expiry,
+            StopsFolder(Path(stops_folder)) if stops_folder is not None else None,
+        ),
         reject_status=reject_status,
         judging_timeout=judging_timeout,
         max_agent_calls=max_agent_calls,

@@ -180,6 +180,7 @@ from ._state import (
     reached,
     resolve_input,
 )
+from ._stops import LastEntry, Stop
 from ._unread import as_made, as_sent, of_conversation
 from ._wire import (
     COUNT_FORMATS,
@@ -298,6 +299,12 @@ _NOT_KEPT = frozenset(
         FAILED_TRY,
     }
 )
+
+_STOP_NOT_KEPT = Refuse(
+    503,
+    "The sentinel server can't write down that a sentinel ended a session or sample, so it judges no model calls. Send this one again later.",
+)
+"""The refusal for every request while a stop can't be written to the stops folder, and for each reply that would tell of one. A crash would lose that stop, so nobody is told of it. A client's SDK sends a request again after a 503."""
 
 _UNDER_REVIEW = Refuse(
     503,
@@ -919,6 +926,8 @@ class Handler:
 
         A request of a run that a sentinel has ended is refused, and the sentinel is not asked again. For a run no eval names, that is a request which continues the conversation the run was ended in.
 
+        While a stop can't be written to the stops folder, every request is refused unjudged, with a 503. Each request has the write tried again first.
+
         A request whose `stream` is neither true, false nor null is refused with a 400, rather than raised as one that can't be read, so that no proxy lets it through unjudged. The sentinel is not asked, nothing of the request is kept for a reply, and its run goes on. An eval is told so by `request_result`, as not judged for the reason `unreadable`.
 
         Args:
@@ -929,6 +938,23 @@ class Handler:
             UnregisteredSampleError: If the request names a sample that a task registered beforehand doesn't hold, or the handler's strictness refuses a request it can't place.
             JudgingTimeoutError: If the sentinel didn't finish within the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, the request is refused with a 504 instead.
         """
+        if not self._state.stops_kept():
+            # A server that can't keep a stop takes no more calls: it might have
+            # to stop them too.
+            self._close_unnamed(
+                Where(request.id, request.proxy_call_id), Tried(), unjudged="error"
+            )
+            return _STOP_NOT_KEPT
+        return self._told(await self._try_request(request))
+
+    def _told(self, answer: Answer) -> Answer:
+        # Every refusal leaves by here, as any of them may tell of a stop: the
+        # exchange that ended the run, or another that it ended.
+        if isinstance(answer, Refuse) and not self._state.stops_kept():
+            return _STOP_NOT_KEPT
+        return answer
+
+    async def _try_request(self, request: Request) -> Answer:
         received = time.time()
         where = Where(request.id, request.proxy_call_id)
         # what the request reached, for the record log: the attempt's, for an
@@ -1137,6 +1163,9 @@ class Handler:
             ModifyError: If the sentinel decides `modify` of a call the sidecar can't change, and rejects none of the turn's calls.
             JudgingTimeoutError: If the sentinel didn't finish within what judging the request left of the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, which the provider's time counts against too, the reply is refused with a 504 instead.
         """
+        return self._told(await self._try_reply(reply, released))
+
+    async def _try_reply(self, reply: Reply, released: bytes) -> Answer:
         received = time.time()
         held = await self._released(reply.id)
         attempt = held.attempt if held is not None else None
@@ -2281,8 +2310,8 @@ class Handler:
         # eval asking keeps nothing alive
         key = _run_key(True, sample_uuid)
         kept = await self._state.peek_run(key)
-        # an ended run keeps no store to copy
-        if kept is None or kept.eval_id != eval_id or kept.closed:
+        # an ended run keeps no store to copy, nor do the stops of one
+        if kept is None or kept.eval_id != eval_id or kept.closed or kept.only_end:
             return None
         await self._state.existing_run(key)
         calls: list[Call] = []
@@ -3926,6 +3955,9 @@ class Handler:
         # an eval's run is one of its samples; any other is an agent's session
         ended = "sample" if held.named else "session"
         refusal = Refuse(400, f"A sentinel ended this {ended} {where}.")
+        stop = partial(
+            Stop, run=held.run, status=refusal.status, message=refusal.message
+        )
         run.in_a_row.pop(held.sample_attempt, None)
         if held.named:
             # a judgment that outlived its attempt ends only that attempt,
@@ -3933,6 +3965,13 @@ class Handler:
             if held.sample_attempt != run.attempt:
                 return refusal
             run.refusal = refusal
+            self._state.keep_stop(
+                stop(
+                    eval_id=run.eval_id,
+                    attempt=run.attempt,
+                    attempt_number=run.attempt_number,
+                )
+            )
             self._end_run_judgings(held.run, refusal)
             ended = held.proxy.inspect
             if ended is not None:
@@ -3953,6 +3992,7 @@ class Handler:
             # a run a header names ends whole too: every conversation of it,
             # such as a subagent's, or one compacted to a new opening
             run.refusal = refusal
+            self._state.keep_stop(stop())
             self._end_run_judgings(held.run, refusal)
             for conversation in run.conversations.values():
                 conversation.rejected.clear()
@@ -3960,12 +4000,12 @@ class Handler:
             return refusal
         if held.answered:
             run.ended_at[held.mark] = refusal
+            last = None
             if held.sent > 0 and held.last is not None:
-                run.ended_on.append(
-                    EndedOn(
-                        held.sent - 1, held.marks[held.sent - 1], held.last, refusal
-                    )
-                )
+                at, before = held.sent - 1, held.marks[held.sent - 1]
+                run.ended_on.append(EndedOn(at, before, held.last, refusal))
+                last = LastEntry(at=at, before=before, **held.last._asdict())
+            self._state.keep_stop(stop(mark=held.mark, last=last))
         # A run no eval names, ended before any reply in its
         # conversation was passed on, is not remembered as ended. Its
         # conversation is still only how it opens, which is all another
@@ -4323,6 +4363,7 @@ def _begin_attempt(run: Run, sample: InspectSample) -> Refuse | None:
         run.store = Store()
         run.requests = {}
         run.refusal = None
+        run.only_end = False
     elif sample.attempt_number == run.attempt_number and sample.attempt != run.attempt:
         return Refuse(
             400,

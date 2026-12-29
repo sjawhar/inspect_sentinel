@@ -128,7 +128,7 @@ Each server is a single Python process that runs on one CPU core, so its through
 **Memory.** The server keeps a sample's or session's state until the eval ends the sample, or until `--sample-expiry` has passed since its last request. An agent outside an eval never ends its session, so the server keeps its state for the whole expiry period. If the server runs short of memory, give it more or shorten `--sample-expiry`.
 
 ::: {.callout-note appearance="simple"}
-`--sample-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new session, with its monitors' state reset.
+`--sample-expiry` also has two other effects. The server can't judge a reply once its request's state has expired, so set the expiry longer than a provider may take to answer one call. And if a terminated agent pauses for longer than the expiry, its next request starts a new session, with its monitors' state reset, unless the server [keeps stops](server.qmd#stops) in a folder.
 :::
 
 ## Limits {#limits}

@@ -41,7 +41,7 @@ Each key under `server` is one of the server's [command-line options](#options),
 | `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-post-quantum` | A `tls` stanza with `cert`, `key`, `client_ca` and `post_quantum` |
 | No option | An `endpoints` mapping: the HTTP services that monitors may call with `context.host.fetch()` ([Calling Services](services.qmd#on-a-server)) |
 
-An option given on the command line overrides the same setting in the file. Relative paths for `tasks` and the `tls` files are relative to the configuration file's folder.
+An option given on the command line overrides the same setting in the file. Relative paths for `tasks`, `stops_folder` and the `tls` files are relative to the configuration file's folder.
 
 The configuration file only names your monitors and protocols. Their Python code must be installed where the server runs, in a package that declares an `inspect_ai` entry point in its `pyproject.toml`:
 
@@ -133,6 +133,23 @@ python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
 ```
 
 A `terminate` then ends every conversation in the session. The proxy must forward the header to the server ([Headers the Sentinel Sees](proxies.qmd#headers)).
+
+### Keeping Stops {#stops}
+
+By default, the server keeps everything in memory. A session that a sentinel ended can go on after the server restarts, or once `--sample-expiry` has passed since its last request. To prevent both, name a folder for the server to write each stop to:
+
+``` bash
+mkdir -p /var/lib/sentinel/stops
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
+  --stops-folder /var/lib/sentinel/stops
+```
+
+-   **A stop is on disk before the client is told of it.** The same goes for an eval's sample that a sentinel ended. If the server can't write a stop, for example because the disk is full, it answers every model request with status 503 until it can. It tries again at each request, so you don't need to restart it.
+-   **The server reads the folder before it starts listening.** It doesn't start if the folder is missing, if it can't read or write the folder, or if a file there holds anything but stops. The one exception is a last line that a crash cut short, which it skips with a warning: no client was told of that stop.
+-   **Servers can share the folder.** Each writes files of its own, named `<id>.jsonl`, and reads everyone's when it starts. A running server doesn't see the stops that another makes, so send all requests of a session to the same server. When you change the number of servers, or which server a session goes to, restart them all.
+-   **A stop has no time limit.** The server never deletes one, so don't let a log rotation tool clean up the folder. To let sessions go on, stop the servers and delete the files that hold their stops.
+
+Only stops are kept: monitors' state and the rest of a session are still lost in a restart.
 
 ### Results {#agent-results}
 
@@ -258,6 +275,7 @@ You can also set every option with a `server` key in the [configuration file](#c
 | `--judging-timeout` | 600 seconds | How long the sentinel may take to check each call ([The Time a Call May Take](timeouts-concurrency.qmd#the-time-a-call-may-take)). Use `inf` for no limit. |
 | `--max-agent-calls` | 60 | How many agent calls are judged at once ([How Many Calls at Once](timeouts-concurrency.qmd#how-many-calls-at-once)). |
 | `--sample-expiry` | 1 day | How long a sample's or session's state is kept after its last request. |
+| `--stops-folder` | none | A folder to keep stops in, so that a session a sentinel ended stays ended after a restart ([Keeping Stops](#stops)). |
 | `--agent-session-header` | none | A request header whose value identifies an agent's session ([Monitoring Agents](#agents)). |
 | `--review-timeout` | none | How long a question shown to a person in an eval waits for an answer. After that, the server gives the cautious answer: `reject` if allowed, otherwise `terminate`. |
 | `--withhold-results` | off | Withhold results from evals ([Withheld Results](#withheld-results)). |

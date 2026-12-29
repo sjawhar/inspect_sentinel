@@ -25,6 +25,7 @@ from ._load import Budget, CallKey
 from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
+from ._stops import Stop, StopsFolder
 from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
 
 V = TypeVar("V")
@@ -646,6 +647,9 @@ class Run:
     closed: bool = False
     """Whether the eval ended the sample, once it was scored. No later attempt starts the run again."""
 
+    only_end: bool = False
+    """Whether the run is known only by the stops kept of it. Its store and requests are gone, so its eval is told that nothing is kept, rather than given an empty store to score. A later attempt starts the run again."""
+
     conversations: dict[str, Conversation] = field(
         default_factory=dict[str, Conversation]
     )
@@ -780,7 +784,7 @@ class Pinned:
 class State(Protocol):
     """Where the sidecar keeps runs, the requests awaiting a reply, and what was recorded for each request.
 
-    A sidecar that runs as several processes needs them to share this, and a run that outlasts a restart needs it kept. Only the in-memory implementation exists, which hands back the objects it keeps, so the handler changes them in place. A shared implementation would also need a way to write them back.
+    A sidecar that runs as several processes needs them to share this, and a run that outlasts a restart needs it kept, of which only the stops are (`keep_stop`). Only the in-memory implementation exists, which hands back the objects it keeps, so the handler changes them in place. A shared implementation would also need a way to write them back.
     """
 
     @property
@@ -790,6 +794,14 @@ class State(Protocol):
 
     async def run(self, key: str) -> Run:
         """The run's state, made new if none is kept. A run its eval ended is not made again: an ended run is handed back, whose `refusal` refuses every request of it."""
+        ...
+
+    def keep_stop(self, stop: Stop) -> None:
+        """Keep a stop for good, so that the run stays ended once its state has expired and after a restart, where the state is set up to. Nothing comes between a stop and its keeping, so this is not async."""
+        ...
+
+    def stops_kept(self) -> bool:
+        """Whether every stop is kept where a crash can't lose it, once any that isn't has been tried again. Nobody is told of a stop until it is."""
         ...
 
     async def hold(self, id: str, held: Held) -> None:
@@ -948,15 +960,22 @@ class State(Protocol):
 
 
 class MemoryState:
-    """State kept in this process, and lost when it stops."""
+    """State kept in this process, and lost when it stops, but for the stops where a folder is given for them."""
 
-    def __init__(self, expiry: float = RUN_EXPIRY) -> None:
+    def __init__(
+        self, expiry: float = RUN_EXPIRY, stops: StopsFolder | None = None
+    ) -> None:
         """Create the state.
 
         Args:
             expiry: How long a run is kept once no request has named it, in seconds. A request still awaiting its reply, and what was recorded for a request, are kept as long.
+            stops: The folder that stops are kept in, and that those of earlier servers were read from. Those stops never expire. None keeps a stop for as long as the rest of its run.
         """
         self._run_expiry = expiry
+        self._stops_folder = stops
+        self._stops: dict[str, list[Stop]] = {}
+        for stop in stops.stops if stops is not None else ():
+            self._stops.setdefault(stop.run, []).append(stop)
         self._runs = _Expiring[Run](expiry)
         self._held = _Expiring[Held](expiry)
         self._recorders = _Expiring[ListRecorder](expiry)
@@ -984,15 +1003,29 @@ class MemoryState:
         return self._run_expiry
 
     async def run(self, key: str) -> Run:
-        run = self._runs.get(key)
-        if run is not None:
-            return run
-        ended = self._ended.get(key)
-        if ended is not None:
-            return ended
-        run = Run()
+        run = self._runs.get(key) or self._ended.get(key) or self._stopped(key)
+        if run is None:
+            run = Run()
+            self._runs.put(key, run)
+        return run
+
+    def _stopped(self, key: str) -> Run | None:
+        # a run that has expired, or that an earlier server had, as its stops
+        # leave it
+        stops = self._stops.get(key)
+        if stops is None:
+            return None
+        run = _run_of(stops)
         self._runs.put(key, run)
         return run
+
+    def keep_stop(self, stop: Stop) -> None:
+        if self._stops_folder is not None:
+            self._stops.setdefault(stop.run, []).append(stop)
+            self._stops_folder.keep(stop)
+
+    def stops_kept(self) -> bool:
+        return self._stops_folder is None or self._stops_folder.kept()
 
     async def hold(self, id: str, held: Held) -> None:
         self._held.put(id, held)
@@ -1076,8 +1109,7 @@ class MemoryState:
         return self._runs.get(key)
 
     async def peek_run(self, key: str) -> Run | None:
-        kept = self._runs.peek(key)
-        return kept if kept is not None else self._ended.peek(key)
+        return self._runs.peek(key) or self._ended.peek(key) or self._stopped(key)
 
     async def end_run(self, key: str, eval_id: str | None = None) -> bool:
         # a run never seen is left as it is, rather than refused from then
@@ -1175,6 +1207,22 @@ class MemoryState:
         for key, (used, expiry, _) in list(self._tasks.items()):
             if now - used >= expiry and key not in self._pinned_tasks:
                 del self._tasks[key]
+
+
+def _run_of(stops: Sequence[Stop]) -> Run:
+    run = Run(only_end=True)
+    for stop in stops:
+        refusal = Refuse(stop.status, stop.message)
+        if stop.mark is not None:
+            run.ended_at[stop.mark] = refusal
+            if (last := stop.last) is not None:
+                digest = EntryDigest(last.fields, last.blocks)
+                run.ended_on.append(EndedOn(last.at, last.before, digest, refusal))
+        elif stop.attempt_number >= run.attempt_number:
+            # the sample's latest attempt, whichever server's file has it
+            run.refusal, run.eval_id = refusal, stop.eval_id
+            run.attempt, run.attempt_number = stop.attempt, stop.attempt_number
+    return run
 
 
 def _eval_key(id: str, eval_id: str) -> str:
