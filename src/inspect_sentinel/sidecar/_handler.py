@@ -48,6 +48,7 @@ from .._host import (
     watching_channels,
 )
 from .._integration import HostContext, resolve_sentinel, run_sentinel
+from .._lent import Lent, lending, lent
 from .._report import Decision, Escalations
 from .._step import (
     AfterGenerate,
@@ -450,7 +451,9 @@ class _Judging:
 
 
 # the judging that the current task belongs to, if the request is an eval's
-_JUDGING: ContextVar[_Judging | None] = ContextVar("sidecar_judging", default=None)
+_JUDGING: ContextVar[Lent[_Judging] | None] = ContextVar(
+    "sidecar_judging", default=None
+)
 
 
 @dataclass(eq=False)
@@ -1793,11 +1796,10 @@ class Handler:
         if group is None or not self._asks_eval:
             # no person is asked through an eval, so the judging never outlives the
             # exchange
-            current = _JUDGING.set(judging)
             self._judgings_in_progress.add(judging)
             attempt.judgings += 1
             try:
-                with judging.scope:
+                with lending(_JUDGING, judging), judging.scope:
                     return await judge()
                 # stopped while it waited on a channel, with nothing decided
                 _settle_stopped(attempt)
@@ -1812,10 +1814,8 @@ class Handler:
                 self._judgings_in_progress.discard(judging)
                 attempt.judgings -= 1
                 self._log_settled(attempt)
-                _JUDGING.reset(current)
 
         async def run() -> None:
-            _JUDGING.set(judging)
             try:
                 with judging.scope:
                     try:
@@ -1872,10 +1872,14 @@ class Handler:
                     judging.error = None
                 judging.answerable.set()
 
+        async def run_as_judging() -> None:
+            with lending(_JUDGING, judging):
+                await run()
+
         self._judgings_in_progress.add(judging)
         attempt.judgings += 1
         try:
-            group.start_soon(run)
+            group.start_soon(run_as_judging)
         except BaseException:
             # never begun, so nothing will bring these back
             self._judgings_in_progress.discard(judging)
@@ -2918,7 +2922,7 @@ class Handler:
             return self._judged(refusal, proxy, held.exchange, attempt)
         # the request goes on to the model, as the client sent it with what
         # this sidecar added
-        judging = _JUDGING.get()
+        judging = lent(_JUDGING)
         if judging is None or self._operation_of(judging.attempt) is None:
             # it goes to the provider now; a request a person was asked about
             # goes when the eval resends it (`_reattach`)
@@ -2965,7 +2969,7 @@ class Handler:
                     # take days, and no connection waits for a person. So this request
                     # stops waiting. A tool's result is reviewed once, by the model call
                     # that asked.
-                    current = _JUDGING.get()
+                    current = lent(_JUDGING)
                     reattach_refusal = (
                         self._refusal_if_reattached(current)
                         if current is not None
@@ -3015,7 +3019,7 @@ class Handler:
                 tool_choice=sent.tool_choice if sent is not None else None,
             )
             under_way = self._judging[key] = _ResultJudging(
-                anyio.Event(), _JUDGING.get()
+                anyio.Event(), lent(_JUDGING)
             )
             try:
                 if _ends(await self._judge(held, run, step)):
@@ -3584,7 +3588,7 @@ class Handler:
             escalations: Escalations,
             choices: Sequence[str],
         ) -> HumanAnswer:
-            judging = _JUDGING.get()
+            judging = lent(_JUDGING)
             assert judging is not None and judging.attempt is attempt
             # Keep what the try has judged so far, for `request_result`, in case its
             # judging is stopped here. The decisions on the earlier steps stay.
@@ -4105,7 +4109,7 @@ async def _channel_waiting(
     if may_ask is not None:
         # calls of the same reply, judged at once, are asked about in turn
         await may_ask.wait()
-    judging = _JUDGING.get()
+    judging = lent(_JUDGING)
     in_run = _RUN_JUDGING.get()
     ended = _run_over(held, run)
     if judging is not None:
@@ -4148,7 +4152,7 @@ async def _channel_waiting(
 def _cause_of_end() -> Cause:
     # why a question for a person stopped waiting with no answer, as far as
     # the judging that asked it knows
-    judging = _JUDGING.get()
+    judging = lent(_JUDGING)
     if judging is not None:
         stopped = judging.attempt.stop_cause
         if stopped in (
@@ -4451,7 +4455,7 @@ def _judging_timed(held: Held) -> Generator[None]:
     # person takes, and any judging after that, is not time the client spent
     # waiting on the call. Calls judged at once are one block, since the client
     # waits for them together.
-    judging = _JUDGING.get()
+    judging = lent(_JUDGING)
     started = time.monotonic()
     try:
         yield

@@ -8,7 +8,12 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
@@ -28,6 +33,7 @@ from inspect_ai.model import ChatMessage, GenerateConfig, ModelOutput
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo
 from inspect_ai.util import Store
 
+from ._lent import Lent, lending, lent
 from ._report import Decision, Escalations, Failed, Observation, Report, Reported
 from ._score import score_step
 from ._step import Step
@@ -479,23 +485,18 @@ def answers_from_record(host: Host) -> bool:
 # each call to a channel.
 ChannelWait: TypeAlias = Callable[[], AbstractAsyncContextManager[None]]
 
-_channel_wait: ContextVar[ChannelWait | None] = ContextVar(
+_channel_wait: ContextVar[Lent[ChannelWait] | None] = ContextVar(
     "inspect_sentinel_channel_wait", default=None
 )
 
 
-@contextmanager
-def watching_channels(wait: ChannelWait) -> Generator[None]:
-    token = _channel_wait.set(wait)
-    try:
-        yield
-    finally:
-        _channel_wait.reset(token)
+def watching_channels(wait: ChannelWait) -> AbstractContextManager[None]:
+    return lending(_channel_wait, wait)
 
 
 @asynccontextmanager
 async def channel_wait() -> AsyncGenerator[None]:
-    wait = _channel_wait.get()
+    wait = lent(_channel_wait)
     with recording_wait():
         if wait is None:
             yield
@@ -514,18 +515,15 @@ ChannelQuestions: TypeAlias = Callable[
     AbstractAsyncContextManager[Callable[[HumanAnswer], None]],
 ]
 
-_channel_questions: ContextVar[ChannelQuestions | None] = ContextVar(
+_channel_questions: ContextVar[Lent[ChannelQuestions] | None] = ContextVar(
     "inspect_sentinel_channel_questions", default=None
 )
 
 
-@contextmanager
-def recording_channel_questions(record: ChannelQuestions) -> Generator[None]:
-    token = _channel_questions.set(record)
-    try:
-        yield
-    finally:
-        _channel_questions.reset(token)
+def recording_channel_questions(
+    record: ChannelQuestions,
+) -> AbstractContextManager[None]:
+    return lending(_channel_questions, record)
 
 
 def _not_recorded(answer: HumanAnswer) -> None:
@@ -536,7 +534,7 @@ def _not_recorded(answer: HumanAnswer) -> None:
 async def channel_question(
     question: HumanQuestion, channel: str
 ) -> AsyncGenerator[Callable[[HumanAnswer], None]]:
-    record = _channel_questions.get()
+    record = lent(_channel_questions)
     if record is None:
         yield _not_recorded
         return

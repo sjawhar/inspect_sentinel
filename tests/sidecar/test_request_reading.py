@@ -41,6 +41,7 @@ from inspect_sentinel.sidecar._proxy_streams import (
     ReplyStreams,
     StreamParams,
 )
+from inspect_sentinel.sidecar._state import Held
 from tests.sidecar._traffic import (
     STREAM,
     anthropic_stream,
@@ -456,3 +457,37 @@ async def test_what_a_monitor_raised_is_not_kept_with_the_records(
     records = await handler.records("x") or []
     assert "failed" in [record.kind for record in records]
     assert [error() for error in raised] == [None]
+
+
+@protocol
+def waits_within_a_limit() -> Protocol:
+    """Wait with a time limit, as each call to a judge model does, and let every step go on."""
+
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        with anyio.move_on_after(3600):
+            await anyio.lowlevel.checkpoint()
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("evals", [False, True], ids=["an agent's", "an eval's"])
+async def test_no_call_stays_with_the_timers_of_its_judging(evals: bool) -> None:
+    # asyncio keeps a timer that was cancelled, with the context it was set in
+    def held() -> int:
+        gc.collect()
+        return sum(isinstance(found, Held) for found in gc.get_objects())
+
+    handler = await holding(Handler(waits_within_a_limit()))
+    before = held()
+
+    async with handler.serving():
+        for n in range(3):
+            sample = f"sample-{n}" if evals else None
+            await handler.request(request(f"x{n}", sample=sample))
+            await handler.reply(reply(message(weather("Paris")), id=f"x{n}"))
+
+        assert held() == before
