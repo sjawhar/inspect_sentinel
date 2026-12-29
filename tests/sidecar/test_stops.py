@@ -273,7 +273,6 @@ def _of_a_later_version(folder: Path) -> str:
 
 
 def _cant_be_read(folder: Path) -> str:
-    # and not by its permissions, which don't hold for root
     (folder / "1.jsonl").mkdir()
     return "1.jsonl"
 
@@ -300,6 +299,26 @@ def test_a_server_that_cant_read_every_stop_doesnt_start(
     assert server.process.returncode == 1
     assert names in "".join(server.log)
     assert server.port is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root may read and write everything.")
+@pytest.mark.parametrize(
+    ("name", "mode"),
+    [(".", 0o000), (".", 0o500), ("1.jsonl", 0o000)],
+    ids=["folder unreadable", "folder read-only", "file unreadable"],
+)
+def test_a_server_that_may_not_use_the_folder_doesnt_start(
+    name: str, mode: int, tmp_path: Path
+) -> None:
+    (tmp_path / "1.jsonl").touch()
+    (tmp_path / name).chmod(mode)
+    try:
+        with pytest.raises(PermissionError) as raised:
+            _server(tmp_path)
+    finally:
+        (tmp_path / name).chmod(0o700)
+
+    assert raised.value.filename == str(tmp_path / name)
 
 
 def test_a_server_killed_as_it_stops_a_session_holds_the_stop_once_it_listens(
