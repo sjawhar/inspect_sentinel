@@ -1,9 +1,11 @@
 import base64
+import gc
 import io
 import json
 import logging
 import threading
 import time
+import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -27,6 +29,7 @@ from inspect_sentinel import (
     human,
     preprocess_step,
     run_children,
+    run_protocols,
     sequential,
 )
 from inspect_sentinel._context import Context
@@ -1421,6 +1424,51 @@ async def test_a_try_whose_judging_fails_still_follows_the_call_another_try_paus
         (question,) = await _list_pending(client)
         await _answer(client, question["id"], "approve")
         assert (await _result(client, until="decided"))["outcome"] == "proceed"
+
+
+class _Broke(RuntimeError):
+    """A `RuntimeError` that a weak reference can be made to."""
+
+
+@protocol
+def fails_once_answered(raised: list[weakref.ref[_Broke]]) -> Protocol:
+    asks = human(stages=["tool_call"])
+
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await run_protocols(asks, context, step)
+        error = _Broke("The rule broke.")
+        raised.append(weakref.ref(error))
+        try:
+            raise error
+        finally:
+            del error
+
+    return decide
+
+
+@pytest.mark.anyio
+async def test_what_fails_a_paused_call_goes_without_the_garbage_collector(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # it holds the call's text, and no exchange is left to raise it in, so it is
+    # logged, and pytest keeps what is logged
+    caplog.set_level(logging.ERROR, logger="inspect_sentinel.sidecar")
+    raised: list[weakref.ref[_Broke]] = []
+    handler = Handler(fails_once_answered(raised))
+    async with _serving(handler) as client:
+        question = await _paused_question(handler, client)
+        gc.disable()
+        try:
+            await _answer(client, question["id"], "approve")
+            await _result(client, until="not_judged")
+            await anyio.wait_all_tasks_blocked()
+            left = [error() for error in raised]
+        finally:
+            gc.enable()
+
+    assert left == [None]
 
 
 @pytest.mark.anyio

@@ -1,27 +1,59 @@
 """A request's body is read once for all that judge it, and none of them changes it for the next."""
 
+import base64
+import contextlib
 import gc
 import json
+import weakref
 from collections.abc import Callable
-from typing import Any
+from functools import partial
+from typing import Any, Literal
 
+import anyio
 import httpx
 import pytest
 
 from inspect_sentinel._context import Context
-from inspect_sentinel._decorators import protocol
-from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import BeforeGenerate
-from inspect_sentinel._types import Protocol
-from inspect_sentinel.sidecar import Handler, _history, _json, _wire
+from inspect_sentinel._decorators import monitor, protocol
+from inspect_sentinel._final import decide_final
+from inspect_sentinel._protocols import concurrent
+from inspect_sentinel._report import Decision, Escalations, Observation
+from inspect_sentinel._results import MonitorFailedError
+from inspect_sentinel._runner import run_monitors
+from inspect_sentinel._step import BeforeGenerate, Step
+from inspect_sentinel._types import Monitor, Monitors, Protocol
+from inspect_sentinel.sidecar import (
+    Handler,
+    JudgingTimeoutError,
+    Refuse,
+    _history,
+    _json,
+    _wire,
+)
+from inspect_sentinel.sidecar._exchange import MAX_BODY_BYTES
 from inspect_sentinel.sidecar._json import read_shared
+from inspect_sentinel.sidecar._json_rpc import SENTINEL_FAILED, RpcError
 from inspect_sentinel.sidecar._proxy_endpoint import PATH, proxy_app
+from inspect_sentinel.sidecar._proxy_streams import (
+    BeginReplyParams,
+    NextReleaseParams,
+    ReplyChunkParams,
+    ReplyStreams,
+    StreamParams,
+)
 from tests.sidecar._traffic import (
+    STREAM,
+    anthropic_stream,
     gemini_request,
+    holding,
+    left_to_the_collector,
+    message,
     openai_ran,
     openai_request,
     ran,
+    reply,
     request,
+    weather,
     weather_rule,
 )
 
@@ -119,7 +151,20 @@ _REQUESTS: dict[str, tuple[str, str, dict[str, Any]]] = {
                     ],
                 },
             ]
-        ),
+        )
+        | {
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "get_weather",
+                            "description": "Get it.",
+                            "parameters": _WEATHER,
+                        }
+                    ]
+                }
+            ]
+        },
     ),
 }
 
@@ -182,6 +227,7 @@ def changes_its_tools() -> Protocol:
     async def decide(
         context: Context, step: BeforeGenerate, escalations: Escalations
     ) -> Decision | None:
+        assert step.tools
         for tool in step.tools:
             tool.parameters.properties["location"].default["city"] = "Tokyo"
         return Decision.proceed()
@@ -228,29 +274,185 @@ async def test_what_was_read_of_a_request_goes_once_it_is_judged() -> None:
     assert _json._shared is None
 
 
-@pytest.mark.anyio
-async def test_no_text_of_a_judged_request_waits_for_the_garbage_collector() -> None:
-    # `serve` has the collector run seldom, and what only it can free stays in
-    # memory until then
-    handler = Handler(weather_rule())
-    gc.collect()
-    gc.disable()
-    try:
-        for n in range(20):
-            await handler.request(request(f"x{n}", then=ran("Oslo", f"{n} {_RESULT}")))
-        # keeps what it finds, rather than frees it
-        gc.set_debug(gc.DEBUG_SAVEALL)
-        gc.collect()
-        garbage: list[object] = gc.garbage
-        left = [
-            type(found)
-            for found in garbage
-            for held in gc.get_referents(found)
-            if isinstance(held, str) and _RESULT in held
-        ]
-    finally:
-        gc.set_debug(0)
-        gc.garbage.clear()
-        gc.enable()
+@protocol
+def ends_badly(at: str, how: str) -> Protocol:
+    """Fail at a stage, wait there for longer than the server lets it, end the run there, or decide there for every sentinel above."""
 
-    assert left == []
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        if type(step).__name__ == at:
+            if how == "fails":
+                raise RuntimeError("The rule broke.")
+            if how == "waits":
+                await anyio.sleep_forever()
+            if how == "ends the run":
+                return Decision.terminate("No.")
+            decide_final(Decision.terminate("No."))
+        return Decision.proceed()
+
+    return decide
+
+
+class Broke(RuntimeError):
+    """A `RuntimeError` that a weak reference can be made to."""
+
+
+@monitor
+def breaks_down(raised: list[weakref.ref[Broke]] | None = None) -> Monitor:
+    """Fail at every request, and note what was raised."""
+
+    async def observe(context: Context, step: BeforeGenerate) -> Observation | None:
+        error = Broke("The monitor broke.")
+        if raised is not None:
+            raised.append(weakref.ref(error))
+        try:
+            raise error
+        finally:
+            del error
+
+    return observe
+
+
+@protocol
+def goes_on_without(monitors: Monitors) -> Protocol:
+    """Proceed whatever becomes of the monitors."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        assert (await run_monitors(monitors, context, step)).failed
+        return Decision.proceed()
+
+    return decide
+
+
+@protocol
+def needs(monitors: Monitors) -> Protocol:
+    """Read what every monitor reported, which raises if one failed."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        observations = await run_monitors(monitors, context, step)
+        assert observations.max_suspicion() is None
+        return Decision.proceed()
+
+    return decide
+
+
+def _beside_a_wait(how: str) -> Protocol:
+    at = "BeforeGenerate"
+    return concurrent({"one": ends_badly(at, how), "other": ends_badly(at, "waits")})
+
+
+# each way that the judging of a call can end, by the sentinel that brings it on
+_ENDS: dict[str, Callable[[], Protocol]] = {
+    "it passes": weather_rule,
+    "a monitor fails, which its protocol allows": lambda: goes_on_without(
+        [breaks_down()]
+    ),
+    "a monitor fails, which its protocol does not allow": lambda: needs(
+        [breaks_down()]
+    ),
+    **{
+        f"one sentinel {how} while another waits": partial(_beside_a_wait, how)
+        for how in ("fails", "ends the run", "decides for all")
+    },
+    **{
+        f"the sentinel {how} at {at}": partial(ends_badly, at, how)
+        for at in ("BeforeGenerate", "AfterGenerate", "BeforeToolCall")
+        for how in ("fails", "waits", "decides for all")
+    },
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("evals", [False, True], ids=["an agent's", "an eval's"])
+@pytest.mark.parametrize("calls", [1, 2], ids=["one call", "two calls"])
+@pytest.mark.parametrize("end", _ENDS)
+async def test_no_text_of_a_judged_call_waits_for_the_garbage_collector(
+    end: str, calls: int, evals: bool
+) -> None:
+    handler = await holding(Handler(_ENDS[end](), judging_timeout=0.05))
+
+    async def judge(n: int) -> None:
+        id, text = f"x{n}", f"{n} {_RESULT}"
+        sample = f"sample-{n}" if evals else None
+        blocks = [weather(text, f"toolu_{k}") for k in range(calls)]
+        # whatever the judging raises goes to the proxy, which has it logged
+        with contextlib.suppress(RuntimeError, JudgingTimeoutError):
+            asked = await handler.request(
+                request(id, text, ran("Oslo", text, "toolu_9"), sample=sample)
+            )
+            if not isinstance(asked, Refuse):
+                await handler.reply(reply(message(*blocks), id=id))
+
+    async with handler.serving():
+        assert await left_to_the_collector(judge, _RESULT) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("release", ["whole", "early"])
+@pytest.mark.parametrize("ends", ["passes", "fails", "is aborted"])
+async def test_no_text_of_a_reply_stream_waits_for_the_garbage_collector(
+    ends: str, release: Literal["whole", "early"]
+) -> None:
+    fails = ends_badly("BeforeToolCall", "fails")
+    handler = Handler(weather_rule() if ends == "passes" else fails, release=release)
+    streams = ReplyStreams(
+        handler,
+        max_body_bytes=MAX_BODY_BYTES,
+        not_judged=lambda ex, id: RpcError(SENTINEL_FAILED, "It was not judged."),
+    )
+
+    async def judge(n: int) -> None:
+        id = f"x{n}"
+        body = anthropic_stream(weather(f"{n} {_RESULT}"))
+        await handler.request(request(id, stream=True))
+        await streams.begin(
+            BeginReplyParams(
+                id=id,
+                provider="anthropic",
+                model="claude-test",
+                status=200,
+                content_type=STREAM,
+            )
+        )
+        data = base64.b64encode(body).decode()
+        await streams.chunk(ReplyChunkParams(id=id, seq=0, data=data))
+        if ends != "is aborted":
+            await streams.end(StreamParams(id=id))
+            last, position = "", 0
+            while last not in ("failed", "finished"):
+                try:
+                    got = await streams.next(NextReleaseParams(id=id, after=position))
+                    last, position = got.outputs[-1].kind, got.position
+                except RpcError:
+                    last = "failed"
+            assert last == ("finished" if ends == "passes" else "failed")
+        await streams.abort(StreamParams(id=id))
+        await anyio.wait_all_tasks_blocked()
+
+    async with streams.serving():
+        assert await left_to_the_collector(judge, _RESULT) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("allowed", [False, True], ids=["not allowed", "allowed"])
+async def test_what_a_monitor_raised_is_not_kept_with_the_records(
+    allowed: bool,
+) -> None:
+    # an exception holds the frames it passed through, and so the whole request,
+    # and the records are kept for a day
+    raised: list[weakref.ref[Broke]] = []
+    broken = [breaks_down(raised)]
+    handler = Handler(goes_on_without(broken) if allowed else needs(broken))
+
+    with contextlib.nullcontext() if allowed else pytest.raises(MonitorFailedError):
+        await handler.request(request())
+    gc.collect()
+
+    records = await handler.records("x") or []
+    assert "failed" in [record.kind for record in records]
+    assert [error() for error in raised] == [None]

@@ -11,9 +11,9 @@ from inspect_ai.tool import ToolCall
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .._context import InspectSample
-from .._report import Decision, Failed, Report, Reported
+from .._report import Decision, Report, Reported
 from .._times import Fetched
-from ._host import Abstained, ModelUsed, Record, Stage
+from ._host import Abstained, ModelUsed, MonitorFailure, Record, Stage
 from ._unread import as_sent
 from ._wire import UnreadableError
 
@@ -342,10 +342,10 @@ def record_json(record: Record) -> dict[str, Any]:
         written["name"] = detail.name
         written["function"] = detail.function
         written["report"] = report_json(detail.report)
-    elif isinstance(detail, Failed):
+    elif isinstance(detail, MonitorFailure):
         written["name"] = detail.name
         written["function"] = detail.function
-        written["error"] = f"{type(detail.error).__name__}: {detail.error}"
+        written["error"] = detail.error
     elif isinstance(detail, Abstained):
         # no report, so its family is its factory's, as the record log gives it
         written["name"] = detail.name

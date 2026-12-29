@@ -442,6 +442,12 @@ class _Judging:
     held: Held | None = None
     """For the judging of a reply, the request that the reply answers. If the judging is stopped because nothing is waiting for its exchange, a model call a person was asked about goes back to waiting for a resend, with this request."""
 
+    def take_error(self) -> Exception:
+        """The exception the judging raised, which the judging then lets go of. An exception holds the frames it passed through, so a judging that kept it would stay in memory, with its request or reply, until the garbage collector runs."""
+        error, self.error = self.error, None
+        assert error is not None
+        return error
+
 
 # the judging that the current task belongs to, if the request is an eval's
 _JUDGING: ContextVar[_Judging | None] = ContextVar("sidecar_judging", default=None)
@@ -1861,6 +1867,9 @@ class Handler:
                 self._judgings_in_progress.discard(judging)
                 attempt.judgings -= 1
                 self._log_settled(attempt)
+                if judging.answered_pending:
+                    # nobody is left to call `take_error`
+                    judging.error = None
                 judging.answerable.set()
 
         self._judgings_in_progress.add(judging)
@@ -1884,7 +1893,7 @@ class Handler:
         if judging.answered_pending:
             return PENDING
         if judging.error is not None:
-            raise judging.error
+            raise judging.take_error()
         assert judging.answer is not None
         return judging.answer
 
@@ -3455,18 +3464,24 @@ class Handler:
                         # group would otherwise wait for one of them, and that
                         # wait is in the clock's reach.
                         await anyio.lowlevel.checkpoint()
+            if failure is not None:
+                if isinstance(failure, anyio.get_cancelled_exc_class()):
+                    # the clock's own, where that is what stopped the judge
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                raise failure
         finally:
+            # An exception holds the frames it passed through, so a frame that
+            # kept it would keep the reply in memory until the garbage collector
+            # runs.
+            failure = None
+            for this in judgings:
+                this.failure = None
             # they were kept as they were made, in whatever order the calls were
             # judged, so that an eval that asks meanwhile is told of them
             place = {id(r): n for n, this in enumerate(judgings) for r in this.records}
             records[recorded:] = sorted(
                 records[recorded:], key=lambda r: place.get(id(r), len(judgings))
             )
-        if failure is not None:
-            if isinstance(failure, anyio.get_cancelled_exc_class()):
-                # the clock's own, where that is what stopped the judge
-                await anyio.lowlevel.checkpoint_if_cancelled()
-            raise failure
         return refusal if refusal is not None else carry_out(decisions)
 
     async def _judge_step(

@@ -3,8 +3,9 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from types import TracebackType
 from typing import TypeAlias
 
 import anyio
@@ -160,22 +161,23 @@ class Budget:
         self.released = True
         self._move_deadline()
 
-    @contextmanager
-    def limiting(self) -> Generator[anyio.CancelScope]:
+    def limiting(self) -> AbstractContextManager[anyio.CancelScope]:
         """Count the block as judging, and cancel it when either clock runs out. The scope's `cancelled_caught` then says so, and `clients_ran_out` which clock it was."""
+        return _Limiting(self)
+
+    def begin_judging(self, scope: anyio.CancelScope) -> anyio.CancelScope | None:
+        """Count a judging in `scope`, which is cancelled when either clock runs out. Returns the scope of the judging it is within, if any."""
         self._read()
         self.judgings += 1
-        with anyio.CancelScope() as scope:
-            previous, self.scope = self.scope, scope
-            self._move_deadline()
-            try:
-                yield scope
-            finally:
-                self._read()
-                self.judgings -= 1
-                self.scope = previous
-        if scope.cancelled_caught and self.clients_is_nearer:
-            self.cut_by_clients = True
+        previous, self.scope = self.scope, scope
+        self._move_deadline()
+        return previous
+
+    def end_judging(self, previous: anyio.CancelScope | None) -> None:
+        """Count the judging that `begin_judging` returned `previous` for as over."""
+        self._read()
+        self.judgings -= 1
+        self.scope = previous
 
     def _unread(self) -> float:
         # the time the running clocks have counted since they were last read
@@ -209,6 +211,35 @@ class Budget:
         )
         self.clients_is_nearer = clients <= judging and clients != math.inf
         self.scope.deadline = self.read + min(clients, judging)
+
+
+class _Limiting:
+    # What `Budget.limiting` returns. It is no `@contextmanager`, since one that
+    # ends a cancellation keeps it, and so the step that was cancelled, in memory
+    # until the garbage collector runs.
+
+    def __init__(self, budget: Budget) -> None:
+        self._budget = budget
+        self._scope = anyio.CancelScope()
+        self._previous: anyio.CancelScope | None = None
+
+    def __enter__(self) -> anyio.CancelScope:
+        self._scope.__enter__()
+        self._previous = self._budget.begin_judging(self._scope)
+        return self._scope
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        raised: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        budget = self._budget
+        budget.end_judging(self._previous)
+        caught = self._scope.__exit__(kind, raised, traceback)
+        if self._scope.cancelled_caught and budget.clients_is_nearer:
+            budget.cut_by_clients = True
+        return caught
 
 
 TRIES_SHARING_A_PLACE = 3

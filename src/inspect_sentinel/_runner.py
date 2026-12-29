@@ -118,16 +118,21 @@ async def _task_group() -> AsyncGenerator[TaskGroup]:
     # asyncio backend already does, and a group holding only cancellations
     # propagates untouched.
     first: BaseException | None = None
+    leaves = _Partition([], [])
     try:
-        async with anyio.create_task_group() as tg:
-            yield tg
-    except BaseExceptionGroup as ex:
-        errors, finals = _partition(ex)
-        if not errors and not finals:
-            raise
-        first = _surface(errors, finals)
-    if first is not None:
-        raise first
+        try:
+            async with anyio.create_task_group() as tg:
+                yield tg
+        except BaseExceptionGroup as ex:
+            leaves = _partition(ex)
+            if not leaves.errors and not leaves.finals:
+                raise
+            first = _surface(*leaves)
+        if first is not None:
+            raise first
+    finally:
+        # as in `_run_member`: what is raised holds this frame
+        del first, leaves
 
 
 async def run_sentinel(
@@ -294,6 +299,8 @@ async def _run_named(
             finally:
                 observations.extend((index, o.reported) for o in observed)
                 failures.extend((index, f) for f in failed)
+                # as in `_run_member`, whose frame holds this one
+                del failed
         else:
             decided: list[_Found[Decision]] = []
             try:
@@ -318,10 +325,21 @@ async def _run_named(
             if any(d.reported.report.action == "terminate" for d in decided):
                 cancel()
 
+    cancellations: list[BaseException] = []
+
+    async def run_beside(
+        index: int, name: str, child: Sentinel, cancel: Callable[[], None]
+    ) -> None:
+        try:
+            await run_one(index, name, child, cancel)
+        except anyio.get_cancelled_exc_class() as ex:
+            cancellations.append(ex)
+            raise
+
     try:
         async with _task_group() as tg:
             for index, (name, child) in enumerate(named):
-                tg.start_soon(run_one, index, name, child, tg.cancel_scope.cancel)
+                tg.start_soon(run_beside, index, name, child, tg.cancel_scope.cancel)
     except Final:
         # a decide_final() outran a terminate already recorded as a decision;
         # its calls went with that record
@@ -334,14 +352,21 @@ async def _run_named(
                 times=replace(times, fetches=()),
             )
         raise
-
-    return Reports(
-        Observations(
-            (o for _, o in sorted(observations, key=lambda t: t[0])),
-            (f for _, f in sorted(failures, key=lambda t: t[0])),
-        ),
-        Decisions(d for _, d in sorted(decisions, key=lambda t: t[0])),
-    )
+    else:
+        return Reports(
+            Observations(
+                (o for _, o in sorted(observations, key=lambda t: t[0])),
+                (f for _, f in sorted(failures, key=lambda t: t[0])),
+            ),
+            Decisions(d for _, d in sorted(decisions, key=lambda t: t[0])),
+        )
+    finally:
+        # as in `run_one`, which holds this list
+        failures.clear()
+        # anyio on asyncio keeps what ended a cancelled task in a frame that this
+        # then holds, and with it the task's own frames
+        while cancellations:
+            cancellations.pop().__traceback__ = None
 
 
 async def _run_child(
@@ -389,6 +414,7 @@ async def _run_child(
             )
             if isinstance(reported, Failed):
                 failed.append(reported)
+                reported = None
             elif reported is not None:
                 found.append(reported)
                 # nothing outranks terminate, so the rest of the group does not run
@@ -403,6 +429,9 @@ async def _run_child(
             child_context, info.name, step, child_name, times=_times_of(nodes)
         )
         raise
+    finally:
+        # as in `_run_member`, whose frame holds this one
+        del failed
 
 
 async def _run_member(
@@ -419,33 +448,34 @@ async def _run_member(
     recorder, factory = layer(child_context, "The runner")
     label = describe(child_name, function.__name__, grouped)
     report: Report | None = None
-    finals: list[Final] = []
+    raised = _Partition([], [])
     failure: BaseException | None = None
+    failed: Failed | None = None
     node = invocation(function.__name__, child_context.path)
     nodes.append(node)
     try:
-        with running(node):
-            # a monitor is never handed the escalations
-            if kind == "monitor":
-                report = await invoke(function, child_context, step)
-            else:
-                report = await invoke(function, child_context, step, escalations)
-    except Final as ex:
-        finals = [ex]
-    except BaseExceptionGroup as ex:
-        # a protocol that fanned out with its own task group or tg_collect
-        errors, finals = _partition(ex)
-        if not errors and not finals:
-            raise
-        if errors:
-            failure = _surface(errors, finals)
-            # a limit ends the sample, whichever leaf surfaced
-            limits = [e for e in errors if isinstance(e, LimitExceededError)]
-            if limits:
-                failure = limits[0]
-    except Exception as ex:
-        failure = ex
-    if failure is not None:
+        try:
+            with running(node):
+                # a monitor is never handed the escalations
+                if kind == "monitor":
+                    report = await invoke(function, child_context, step)
+                else:
+                    report = await invoke(function, child_context, step, escalations)
+        except Final as ex:
+            raised.finals.append(ex)
+        except BaseExceptionGroup as ex:
+            # a protocol that fanned out with its own task group or tg_collect
+            raised = _partition(ex)
+            if not raised.errors and not raised.finals:
+                raise
+            if raised.errors:
+                # a limit ends the sample, whichever leaf surfaced
+                failure = next(
+                    (e for e in raised.errors if isinstance(e, LimitExceededError)),
+                    _surface(*raised),
+                )
+        except Exception as ex:
+            failure = ex
         if (
             kind == "monitor"
             and isinstance(failure, Exception)
@@ -463,23 +493,28 @@ async def _run_member(
                 child_context, factory, step, failed, times=_times_of([node])
             )
             return failed
-        raise failure
-    if finals:
-        # a descendant's final passes this function by: it did not finish
-        own = finals[0].origin is None
-        final = _on_final(
-            finals,
-            kind,
-            child_context,
-            step,
-            child_name,
-            function.__name__,
-            label,
-            nodes,
-        )
-        if own:
-            _succeeded(node)
-        raise final
+        if failure is None and raised.finals:
+            # a descendant's final passes this function by: it did not finish
+            own = raised.finals[0].origin is None
+            failure = _on_final(
+                raised.finals,
+                kind,
+                child_context,
+                step,
+                child_name,
+                function.__name__,
+                label,
+                nodes,
+            )
+            if own:
+                _succeeded(node)
+        if failure is not None:
+            raise failure
+    finally:
+        # An exception holds the frames it passed through, and each of those its
+        # caller's. So any of them that kept the exception would keep the step in
+        # memory until the garbage collector runs.
+        del raised, failure, failed
     if report is not None and not isinstance(report, report_type):
         raise TypeError(
             f"{kind} {label} returned a {type(report).__name__}; a {kind} must return {report_type.__name__} or None."

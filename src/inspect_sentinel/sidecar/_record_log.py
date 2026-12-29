@@ -27,7 +27,14 @@ from .._context import Context, InspectSample
 from .._report import Decision, Failed, Report, Reported
 from .._step import Step
 from .._times import FunctionTimes
-from ._host import Abstained, ListRecorder, ModelUsed, Record, Stage
+from ._host import (
+    Abstained,
+    ListRecorder,
+    ModelUsed,
+    MonitorFailure,
+    Record,
+    Stage,
+)
 from ._inspect_client import fetches_json, judging_usage, report_json
 from ._review import Review
 
@@ -603,12 +610,12 @@ def record_fields(record: Record, step_id: str) -> dict[str, Any]:
         "path": record.path,
     }
     detail = record.detail
-    if isinstance(detail, Failed):
+    if isinstance(detail, MonitorFailure):
         fields |= {
             "kind": "observation",
             "status": "error",
             "function": detail.function,
-            "error": f"{type(detail.error).__name__}: {detail.error}",
+            "error": detail.error,
         }
     elif isinstance(detail, Reported):
         report: Report = detail.report

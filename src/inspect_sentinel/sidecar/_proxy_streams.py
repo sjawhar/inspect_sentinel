@@ -319,7 +319,9 @@ class ReplyStreams:
                 await open.changed.wait()
         open.touched = anyio.current_time()
         if not open.outputs and open.error is not None:
-            raise open.error
+            # a new one, since an exception that is raised holds this frame, and
+            # so the stream
+            raise RpcError(open.error.code, open.error.message)
         if open.done and not open.outputs and open.error is None:
             # everything was collected, so the stream is let go of
             self._open.pop(given.id, None)

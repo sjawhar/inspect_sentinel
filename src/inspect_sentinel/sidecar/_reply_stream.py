@@ -237,8 +237,13 @@ class ReplyStream:
                 if self._aborted:
                     break
                 yield output
-        if self._raised is not None:
-            raise self._raised
+        raised, self._raised = self._raised, None
+        if raised is not None:
+            try:
+                raise raised
+            finally:
+                # as in `_kept_alive`
+                del raised
 
     async def _hold_unless_asked_for(self) -> None:
         # Only a stream that a known request asked for goes out as it arrives.
@@ -283,7 +288,12 @@ class ReplyStream:
             finally:
                 group.cancel_scope.cancel()
         if raised is not None:
-            raise raised
+            try:
+                raise raised
+            finally:
+                # it holds this frame, so a frame that kept it would keep the
+                # reply in memory until the garbage collector runs
+                del raised
 
     async def _keep_alive(self, every: float) -> None:
         while not self._closed():
@@ -494,6 +504,10 @@ class ReplyStream:
     def _finish(self) -> None:
         self._finished = True
         self._held.clear()
+        # The keepalive's task ends by being cancelled, which anyio on asyncio
+        # keeps, and so the stream, in memory until the garbage collector runs.
+        # What was read of the reply doesn't wait for that.
+        self._events = _Released(self._start)
         self._drained.set()
 
     async def _until(self, done: Callable[[], bool]) -> None:

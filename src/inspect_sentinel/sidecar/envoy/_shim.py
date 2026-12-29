@@ -165,7 +165,13 @@ class EnvoyShim(rpc.ExternalProcessorServicer):
 
             task.add_done_callback(retrieved)
             raise
-        return task.result()
+        try:
+            return task.result()
+        finally:
+            # the task holds what the judgment raised, which holds this frame, so
+            # a frame that kept the task would keep the exchange in memory until
+            # the garbage collector runs
+            del task
 
 
 # never shown to a sentinel, whatever the operator lists

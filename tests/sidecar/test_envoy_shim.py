@@ -25,7 +25,7 @@ from google.protobuf import json_format
 from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
-from inspect_sentinel._step import BeforeGenerate, BeforeToolCall
+from inspect_sentinel._step import BeforeGenerate, BeforeToolCall, Step
 from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Handler, Pass, Replace, Reply, Request
 from inspect_sentinel.sidecar._handler import RequestResult
@@ -50,6 +50,7 @@ from tests.sidecar._traffic import (
     every_call_rule,
     holding,
     inspect_headers,
+    left_to_the_collector,
     message,
     notes_headers_slowly,
     waits_at_requests,
@@ -1079,6 +1080,37 @@ async def test_judgment_that_fails_after_envoy_stopped_waiting_is_logged_by_the_
         logged.getMessage(),
     )
     assert logged.exc_info is not None
+
+
+@protocol
+def fails_at(at: str) -> Protocol:
+    """Fail at one stage."""
+
+    async def decide(
+        context: Context, step: Step, escalations: Escalations
+    ) -> Decision | None:
+        if type(step).__name__ == at:
+            raise RuntimeError("the rule broke")
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("at", ["BeforeGenerate", "BeforeToolCall"])
+async def test_no_text_of_a_call_the_sentinel_fails_on_waits_for_the_garbage_collector(
+    at: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pytest keeps what is logged, with the exception
+    caplog.set_level(logging.CRITICAL, logger="inspect_sentinel")
+    handler = Handler(fails_at(at))
+
+    async def judge(n: int) -> None:
+        asked = _asking(f"{n} Is it dry?")
+        answered = _reply(message(weather(f"{n} Is it dry?")))
+        await _process([*asked, *answered], handler)
+
+    assert await left_to_the_collector(judge, "Is it dry?") == []
 
 
 _CLASH = """

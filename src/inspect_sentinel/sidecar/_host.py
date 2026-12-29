@@ -642,6 +642,20 @@ class Abstained:
 
 
 @dataclass(frozen=True)
+class MonitorFailure:
+    """A monitor function that raised instead of reporting. It says what was raised, and doesn't hold it: an exception holds the frames it passed through, and with them the step, and a record is kept long after its step is judged."""
+
+    name: str
+    """The instance's name."""
+
+    function: str
+    """The name of the function that raised."""
+
+    error: str
+    """The exception's type and message."""
+
+
+@dataclass(frozen=True)
 class Record:
     """One thing the runner recorded while a sentinel judged a step."""
 
@@ -657,7 +671,7 @@ class Record:
     factory: str
     """Registry name of the instance's factory."""
 
-    detail: Reported[Report] | Failed | Abstained | str
+    detail: Reported[Report] | MonitorFailure | Abstained | str
     """The report or failure with its instance identity, the instance and function for a function that abstained after making calls, or the instance name for a cancellation or bypass."""
 
     call: str | None = None
@@ -704,7 +718,12 @@ class ListRecorder:
         *,
         times: FunctionTimes | None = None,
     ) -> None:
-        self._add("failed", context, factory, step, failed, times)
+        failure = MonitorFailure(
+            failed.name,
+            failed.function,
+            f"{type(failed.error).__name__}: {failed.error}",
+        )
+        self._add("failed", context, factory, step, failure, times)
 
     def cancelled(
         self,
@@ -757,7 +776,11 @@ class ListRecorder:
         context: Context,
         factory: str,
         step: Step,
-        detail: Reported[Report] | Reported[Decision] | Failed | Abstained | str,
+        detail: Reported[Report]
+        | Reported[Decision]
+        | MonitorFailure
+        | Abstained
+        | str,
         times: FunctionTimes | None,
     ) -> None:
         call = (

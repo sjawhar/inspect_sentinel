@@ -1,8 +1,9 @@
+import gc
 import hashlib
 import hmac
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -581,3 +582,29 @@ class FailsAt(Handler):
     def reply_not_judged(self, id: str, reason: Any) -> Any:
         self._called("reply_not_judged")
         return super().reply_not_judged(id, reason)
+
+
+async def left_to_the_collector(
+    judge: Callable[[int], Awaitable[None]], text: str
+) -> list[type]:
+    """The types of what holds `text` after three calls of `judge`, each given its number, and only the garbage collector can free. `serve` has the collector run seldom, and until then what only it can free stays in memory."""
+    await judge(0)
+    gc.collect()
+    gc.disable()
+    try:
+        for n in range(1, 4):
+            await judge(n)
+        # keeps what it finds, rather than frees it
+        gc.set_debug(gc.DEBUG_SAVEALL)
+        gc.collect()
+        garbage: list[object] = gc.garbage
+        return [
+            type(found)
+            for found in garbage
+            for held in gc.get_referents(found)
+            if isinstance(held, str | bytes | bytearray) and text in str(held)
+        ]
+    finally:
+        gc.set_debug(0)
+        gc.garbage.clear()
+        gc.enable()
