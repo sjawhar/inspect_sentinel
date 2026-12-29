@@ -895,6 +895,7 @@ class _DeliveryIsCancelled(Handler):
 
 
 _WEATHER = _reply(message(weather("Paris")))
+_TWICE = _reply(message(weather("Paris"), weather("Tokyo", "toolu_2")))
 _OVERLOADED = pb.ProcessingRequest(
     response_headers=_headers({":status": "529", "content-type": "application/json"})
 )
@@ -910,6 +911,7 @@ _OVERLOADED = pb.ProcessingRequest(
         (lambda: FailsAt("reply", "reply_not_judged"), [*_REQUEST, _OVERLOADED], 2),
         (lambda: Handler(cancelled_at(BeforeGenerate)), _REQUEST, 1),
         (lambda: Handler(cancelled_at(BeforeToolCall)), [*_REQUEST, *_WEATHER], 3),
+        (lambda: Handler(cancelled_at(BeforeToolCall)), [*_REQUEST, *_TWICE], 3),
         (lambda: _DeliveryIsCancelled(weather_rule()), [*_REQUEST, *_WEATHER], 3),
     ],
     ids=[
@@ -918,6 +920,7 @@ _OVERLOADED = pb.ProcessingRequest(
         "and again as it stops",
         "its judging of the request is cancelled",
         "its judging of the reply is cancelled",
+        "its judging of a reply with two calls is cancelled",
         "its delivery of the reply is cancelled",
     ],
 )

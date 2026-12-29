@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeAlias
 
+import anyio
 from inspect_ai.model import (
     ChatMessage,
     GenerateConfig,
@@ -138,7 +139,7 @@ JUDGE_MODEL_SETTINGS = (*CONNECTION_SETTINGS, *CALL_SETTINGS)
 """The `GenerateConfig` fields an operator may set for the models a sidecar's monitors call."""
 
 ADAPTIVE_CONNECTIONS = 300
-"""The most connections at once that a judge model's pool adapts up to, unless the operator sets its connections. inspect_ai's own ceiling of 100 suits one researcher's eval, and a shared sidecar judging 60 agent calls with two monitors on one judge model can use 120."""
+"""The most connections at once that a judge model's pool adapts up to, unless the operator sets its connections. inspect_ai's own ceiling of 100 suits one researcher's eval, and a shared sidecar judging 60 agent calls with two monitors on one judge model can use 120, and more where a reply holds several tool calls, since they are judged at once."""
 
 # why a field an operator might reach for isn't one of theirs to set
 _NOT_AN_OPERATORS = {
@@ -498,6 +499,7 @@ class RunHost:
         ask: AskHuman | None = None,
         *,
         waiting: Callable[[], AbstractContextManager[None]] | None = None,
+        may_ask: anyio.Event | None = None,
     ) -> None:
         """Wrap the sidecar's host for a run.
 
@@ -506,11 +508,13 @@ class RunHost:
             eval: The sample the run is, where its task was registered.
             ask: Asks a person about a step. It is given for a run that an Inspect eval names, because that eval's approval UI shows the question. None when nobody can be asked.
             waiting: Entered around the sidecar's own host asking a person, where `ask` is None: a host with its own way to ask may wait for the person, and the handler stops the clocks of the model call's budget meanwhile.
+            may_ask: Set once a person may be asked, where the step is judged at once with others. Asking waits for it, however the person is asked. None where nothing else is judged with the step.
         """
         self._host = host
         self._eval = eval
         self._ask = ask
         self._waiting = waiting
+        self._may_ask = may_ask
 
     @property
     def eval(self) -> EvalContext | None:
@@ -566,6 +570,9 @@ class RunHost:
         """Ask a person about the step, if the run has someone to ask. Otherwise return the answer of the sidecar's own host."""
         if self._ask is not None:
             check_choices(step, choices)
+        if self._may_ask is not None:
+            await self._may_ask.wait()
+        if self._ask is not None:
             return await self._ask(step, escalations, choices)
         if self._waiting is None:
             return await self._host.ask_human(step, escalations, choices)

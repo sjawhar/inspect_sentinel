@@ -217,7 +217,8 @@ async def _sidecar(
             "error_event",
             "terminate",
             ["Paris", None, "Lima"],
-            ["proceed", "terminate"],
+            # Lima was judged at once with Tokyo, though nothing came of it
+            ["proceed", "terminate", "proceed"],
         ),
     ],
     ids=["one call taken out", "every call rejected", "run ended"],
@@ -250,12 +251,12 @@ async def test_what_a_reply_released_early_came_to_is_recovered(
 
 @protocol
 def waits_then(action: str, asked: anyio.Event, go: anyio.Event) -> Protocol:
-    """Decide `action` for the first call once `go` is set, setting `asked` when asked, and let the others go."""
+    """Decide `action` for the first call, Paris's, once `go` is set, setting `asked` when asked, and let the others go."""
 
     async def decide(
         context: Context, step: BeforeToolCall, escalations: Escalations
     ) -> Decision | None:
-        if asked.is_set():
+        if step.call.arguments.get("location") != "Paris":
             return Decision.proceed()
         asked.set()
         await go.wait()
@@ -327,7 +328,10 @@ async def test_a_turn_the_sentinel_failed_on_mid_stream_was_not_judged() -> None
             recovered = await eval.recover(_IRID)
 
     assert outputs[-1]["kind"] == "error_event"
-    assert recovered == Recovered("not_judged", reason="error", decided=[])
+    # what was recorded of the calls judged at once with the one it failed on
+    assert recovered == Recovered(
+        "not_judged", reason="error", decided=["proceed", "proceed"]
+    )
 
 
 @pytest.mark.anyio

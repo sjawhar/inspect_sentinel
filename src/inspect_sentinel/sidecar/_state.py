@@ -134,7 +134,7 @@ class Tried:
     """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
-        """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and the one its judging stopped short of.
+        """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and those its judging stopped short of, which are several where a reply's calls were being judged at once.
 
         A step the attempt began and didn't judge wasn't judged for the reason the attempt stands at. Where the attempt began none, the stage it had reached wasn't: its request's, or its reply's once the request was passed on. A step still being judged is left out.
 

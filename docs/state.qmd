@@ -116,6 +116,10 @@ The functions of a `MonitorGroup` share one instance path, and so one view of th
 
 Two separate monitors don't share state, even if they use the same `StoreModel` class. To share state between functions, return them from one factory as a group.
 
+## Tool Calls Checked at the Same Time
+
+When a model makes several tool calls in one turn, a monitor can be running on more than one of them at the same time, and all of them share its state. If the monitor reads its state, awaits something such as a judge model, and then writes the state back, it can overwrite what it wrote for another tool call in the meantime. Read and write the state with no `await` in between, as `failure_count()` does.
+
 ## Reading State From a Log
 
 The state is saved in the log as part of the sample's store. Each field is stored under a key made of the class name, the instance path and the field name, separated by colons. For the example above, the key is `Failures:failure_count:count`.

@@ -21,7 +21,7 @@ from inspect_sentinel._context import Context
 from inspect_sentinel._decorators import protocol
 from inspect_sentinel._report import Decision, Escalations
 from inspect_sentinel._step import AfterGenerate, BeforeToolCall
-from inspect_sentinel._types import Protocol
+from inspect_sentinel._types import Protocol, ProtocolGroup
 from inspect_sentinel.sidecar import (
     ErrorEvent,
     Finished,
@@ -874,6 +874,25 @@ def slowly(seconds: float, action: str) -> Protocol:
     return decide
 
 
+@protocol
+def slowly_at_the_turn_and_its_calls(seconds: float) -> ProtocolGroup:
+    """Let a model's turn go after `seconds`, and then each of its calls after `seconds` more."""
+
+    async def turn(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(seconds)
+        return Decision.proceed()
+
+    async def call(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        await anyio.sleep(seconds)
+        return Decision.proceed()
+
+    return ProtocolGroup(turn, call)
+
+
 def _events_read_with_sdk(name: str, body: bytes) -> list[Any]:
     # the events a client of the provider's SDK reads from a stream it is sent
     def answer(request: httpx2.Request) -> httpx2.Response:
@@ -1035,15 +1054,21 @@ async def test_no_keepalive_goes_out_before_the_format_is_known() -> None:
 
 @pytest.mark.anyio
 async def test_a_reply_released_early_has_one_budget_for_all_its_judging() -> None:
-    # each call alone is within the limit, and the three together are not, as
-    # when the reply is held whole
+    # the turn's judging and its calls' are each within the limit, and the two
+    # together are not, as when the reply is held whole
     asked, reply = _exchange("anthropic", inspect=True)
-    whole = await holding(Handler(slowly(0.06, "proceed"), judging_timeout=0.1))
+    whole = await holding(
+        Handler(slowly_at_the_turn_and_its_calls(0.06), judging_timeout=0.1)
+    )
     await whole.request(asked)
     with pytest.raises(JudgingTimeoutError):
         await whole.reply(reply)
     early = await holding(
-        Handler(slowly(0.06, "proceed"), release="early", judging_timeout=0.1)
+        Handler(
+            slowly_at_the_turn_and_its_calls(0.06),
+            release="early",
+            judging_timeout=0.1,
+        )
     )
     await early.request(asked)
 

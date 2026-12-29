@@ -470,6 +470,24 @@ class _ResultJudging:
     """Whether the judging asked a person. No connection waits for a person, so from then on a request that holds the same result is answered at once."""
 
 
+@dataclass(eq=False)
+class _CallJudging:
+    """The judging of one tool call of a reply, whose calls are judged at once."""
+
+    step: BeforeToolCall
+    outcome: StageOutcome
+    records: list[Record] = field(default_factory=list[Record])
+    """What was recorded of the call. In the exchange's own records, those of the calls judged with it come in between."""
+    may_ask: anyio.Event = field(default_factory=anyio.Event)
+    """Set once every call before it in the reply is decided, and none ended the run. A person is asked about the call only then."""
+    done: anyio.Event = field(default_factory=anyio.Event)
+    """Set once the call is judged or its judging has failed."""
+    judged: Judged | None = None
+    """What the call came to, once judged."""
+    failure: BaseException | None = None
+    """What its judging raised, if it did."""
+
+
 @dataclass
 class StepCounts:
     """The steps at one stage."""
@@ -1102,7 +1120,7 @@ class Handler:
     async def reply(self, reply: Reply, *, released: bytes = b"") -> Answer:
         """Judge a reply before the proxy passes any of it on.
 
-        The reply is put to the sentinel as an `AfterGenerate` step, then each tool call in it as a `BeforeToolCall` step, in order, leaving out a stage nothing in the sentinel watches. Every call is judged, as in Inspect's own process, unless one ends the run. The rejected calls are taken out of the reply and the rest of the turn goes on, answered with `Replace`, as the other calls of a turn still run in Inspect's own process. Each later request of the conversation that holds the turn has the calls taken out put back, each with its rejection as its result. A turn whose every call is rejected is refused whole, as is one that can't be edited, and its rejections are added to the later requests of its conversation. The third turn refused whole in a row within an attempt at a sample ends the run; a turn in which a call ran starts the count again. A provider's error, a reply in a status outside 2xx, is passed on unjudged; a reply in any 2xx is the model's, and judged, as the provider's SDK reads it so.
+        The reply is put to the sentinel as an `AfterGenerate` step, then its tool calls as `BeforeToolCall` steps, all at once, leaving out a stage nothing in the sentinel watches. Every call is judged, as in Inspect's own process, unless one ends the run. The first call in the reply's order that ends the run, or whose judging fails, decides what the reply comes to, whichever is judged first. The rejected calls are taken out of the reply and the rest of the turn goes on, answered with `Replace`, as the other calls of a turn still run in Inspect's own process. Each later request of the conversation that holds the turn has the calls taken out put back, each with its rejection as its result. A turn whose every call is rejected is refused whole, as is one that can't be edited, and its rejections are added to the later requests of its conversation. The third turn refused whole in a row within an attempt at a sample ends the run; a turn in which a call ran starts the count again. A provider's error, a reply in a status outside 2xx, is passed on unjudged; a reply in any 2xx is the model's, and judged, as the provider's SDK reads it so.
 
         For an Inspect eval, what was decided is kept for `request_result`: every step judged during the exchange, the request's first. A turn handed over with calls taken out or changed, or refused, is kept with the calls a decision acted on redacted, as the eval is handed them.
 
@@ -3062,22 +3080,34 @@ class Handler:
         calls = (message.tool_calls or []) if BeforeToolCall in self._watched else []
         rejected: list[tuple[ToolCall, Decision]] = []
         modified: dict[str, ToolCall] = {}
+        steps: list[BeforeToolCall] = []
         for call in calls:
             assert message.id is not None
-            step = BeforeToolCall(
-                conversation=held.conversation,
-                message=message.text,
-                message_id=message.id,
-                assistant_message=message,
-                call=call,
-                view=self._view(call, run),
-                input=held.input,
-                agent_messages=None,
-                history=list(conversation.sent),
-                tools=held.offered.tools,
-                tool_choice=held.offered.tool_choice,
+            steps.append(
+                BeforeToolCall(
+                    conversation=held.conversation,
+                    message=message.text,
+                    message_id=message.id,
+                    assistant_message=message,
+                    call=call,
+                    view=self._view(call, run),
+                    input=held.input,
+                    agent_messages=None,
+                    history=list(conversation.sent),
+                    tools=held.offered.tools,
+                    tool_choice=held.offered.tool_choice,
+                )
             )
-            decision = await self._judge(held, run, step)
+        # a lone call is judged as a step of any other stage is
+        decisions = (
+            await self._judge_calls(held, run, steps)
+            if len(steps) > 1
+            else [await self._judge(held, run, step) for step in steps]
+        )
+        # The calls after one that ended the run have no decision, and are never
+        # come to. That any other has none is an error, so that no call goes on
+        # unjudged.
+        for call, decision in zip(calls, decisions, strict=True):
             if decision is None or decision.action == "proceed":
                 continue
             if decision.action == "terminate":
@@ -3293,27 +3323,91 @@ class Handler:
         )
 
     async def _judge(self, held: Held, run: Run, step: Step) -> Decision | None:
-        recorded = len(held.recorder.records)
-        reviewed = len(held.attempt.reviews) if held.attempt is not None else 0
-        call = (
-            step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
-        )
-        # the step's outcome, known once it is judged or its attempt is stopped
-        outcome = StageOutcome(stage(step), call)
-        held.tried.stages.append(outcome)
+        with _judging_timed(held):
+            judged = await self._judge_step(held, run, step, _begun(held, step), [])
+        held.exchange.judged.append(judged)
+        return judged.decision
+
+    async def _judge_calls(
+        self, held: Held, run: Run, steps: Sequence[BeforeToolCall]
+    ) -> list[Decision | None]:
+        # The decisions on a reply's calls, in the reply's order, up to the first
+        # that ends the run. The calls are judged at once, and how many of them
+        # ask a judge model at one time is limited by the model's connection
+        # pool, as every judge call of the sidecar is. What they came to is read
+        # in the reply's order, and the first call that ends the run or fails
+        # stops those after it. So the reply comes to what it would if each call
+        # were judged only once the one before it was decided, whichever is
+        # judged first.
+        judgings = [_CallJudging(step, _begun(held, step)) for step in steps]
+
+        async def judge(this: _CallJudging) -> None:
+            try:
+                this.judged = await self._judge_step(
+                    held, run, this.step, this.outcome, this.records, this.may_ask
+                )
+            except (Exception, anyio.get_cancelled_exc_class()) as ex:
+                # A cancellation can be the sentinel's own, as from a library it
+                # uses. It is a failure like any other, read in the reply's
+                # order: raised here, it would cancel the group, which would
+                # then end as if the calls had been judged.
+                this.failure = ex
+            this.done.set()
+
+        records = held.recorder.records
+        recorded = len(records)
+        decisions: list[Decision | None] = []
+        failure: BaseException | None = None
+        try:
+            with _judging_timed(held):
+                async with anyio.create_task_group() as group:
+                    for this in judgings:
+                        group.start_soon(judge, this)
+                    for position, this in enumerate(judgings, 1):
+                        this.may_ask.set()
+                        await this.done.wait()
+                        if this.judged is not None:
+                            held.exchange.judged.append(this.judged)
+                            decisions.append(this.judged.decision)
+                        if this.judged is None or _ends(this.judged.decision):
+                            failure = this.failure
+                            _warn_of_failures(judgings[position:])
+                            group.cancel_scope.cancel()
+                            break
+        finally:
+            # they were kept as they were made, in whatever order the calls were
+            # judged, so that an eval that asks meanwhile is told of them
+            place = {id(r): n for n, this in enumerate(judgings) for r in this.records}
+            records[recorded:] = sorted(
+                records[recorded:], key=lambda r: place.get(id(r), len(judgings))
+            )
+        if failure is not None:
+            raise failure
+        return decisions
+
+    async def _judge_step(
+        self,
+        held: Held,
+        run: Run,
+        step: Step,
+        outcome: StageOutcome,
+        records: list[Record],
+        may_ask: anyio.Event | None = None,
+    ) -> Judged:
+        # `records` is given each record of the step, and `may_ask`, for a step
+        # judged at once with others, is set once a person may be asked about it
+        call = outcome.call
         where = held.where
         step_id = call if call is not None else where.generate_id
         entries = self._entries
-        recorder = (
-            held.recorder
-            if entries is None
-            else LoggedRecorder(
-                held.recorder,
-                lambda record: entries.write(
-                    "record", where, lambda: record_fields(record, step_id)
-                ),
-            )
-        )
+
+        def kept(record: Record) -> None:
+            records.append(record)
+            if entries is not None:
+                entries.write("record", where, lambda: record_fields(record, step_id))
+
+        # the ids of the questions a person is asked through the eval
+        question_ids: list[str] = []
         questions = (
             nullcontext()
             if entries is None
@@ -3322,7 +3416,6 @@ class Handler:
         # which models judged the step, for the eval: its roles don't reach here
         # each judge call's billed usage goes to the attempt as soon as the
         # call is done, so an eval asking while the step is judged sees it
-        judging = _JUDGING.get()
         with noting_models(
             held.attempt.judging_usage
             if held.attempt is not None
@@ -3333,71 +3426,48 @@ class Handler:
             # kept only for the record log, which alone reads them
             if entries is not None:
                 outcome.models = models.called
-            started = time.monotonic()
-            try:
-                with (
-                    watching_channels(partial(_channel_waiting, held, run)),
-                    questions,
-                ):
-                    decision = await run_sentinel(
-                        self._protocol,
-                        HostContext(
-                            host=RunHost(
-                                self._host,
-                                run.eval,
-                                self._asker(held, run),
-                                waiting=partial(_person_waited_for, held),
-                            ),
-                            recorder=recorder,
-                            store=held.store,
-                            proxy=held.proxy,
+            with (
+                watching_channels(partial(_channel_waiting, held, run, may_ask)),
+                questions,
+            ):
+                decision = await run_sentinel(
+                    self._protocol,
+                    HostContext(
+                        host=RunHost(
+                            self._host,
+                            run.eval,
+                            self._asker(held, run, question_ids),
+                            waiting=partial(_person_waited_for, held),
+                            may_ask=may_ask,
                         ),
-                        step,
-                    )
-            finally:
-                # The client waited on its model call while the step was judged, whether
-                # or not the judging failed, until the call was answered "pending
-                # review". The time a person takes, and any judging after that, is not
-                # time the client spent waiting on the call.
-                ended = time.monotonic()
-                if held.attempt is not None:
-                    if judging is not None and judging.answered_pending_at is not None:
-                        ended = min(ended, judging.answered_pending_at)
-                    held.attempt.judging_time += max(0.0, ended - started)
-                else:
-                    # a call no eval follows, for its end in the record log
-                    held.tried.judging_time += ended - started
+                        recorder=LoggedRecorder(held.recorder, kept),
+                        store=held.store,
+                        proxy=held.proxy,
+                    ),
+                    step,
+                )
         if held.attempt is None or not held.attempt.settled.is_set():
             # judging that had nothing left to wait for runs to its end after
             # its attempt was stopped, and the step stays one it didn't judge
             outcome.judged = True
             outcome.action = decision.action if decision is not None else None
             self._log_stage(where, outcome)
-        held.exchange.judged.append(
-            Judged(
-                stage(step),
-                call,
-                decision,
-                held.recorder.records[recorded:],
-                tuple(models.called),
-                tuple(
-                    review.id
-                    for review in (
-                        held.attempt.reviews[reviewed:]
-                        if held.attempt is not None
-                        else []
-                    )
-                ),
-            )
+        return Judged(
+            outcome.stage,
+            call,
+            decision,
+            records,
+            tuple(models.called),
+            tuple(question_ids),
         )
-        return decision
 
-    def _asker(self, held: Held, run: Run) -> AskHuman | None:
+    def _asker(self, held: Held, run: Run, question_ids: list[str]) -> AskHuman | None:
         # A sentinel can ask a person only for a run that an Inspect eval names and
         # whose request passed the check of its header. The eval shows the question in
         # Inspect's approval UI. For any other run there is nobody to ask, and the
         # question is answered with caution. The same holds for every run when evals
         # aren't sent results or the host has its own way to ask a person.
+        # `question_ids` is given the id of each question.
         sample = held.proxy.inspect
         request_id = held.proxy.headers.get(REQUEST_ID)
         attempt = held.attempt
@@ -3565,6 +3635,7 @@ class Handler:
             # the review record stays with the try, whether or not the step reaches a
             # decision
             attempt.reviews.append(question.review)
+            question_ids.append(question.id)
             # The number of the try that asked is stored with the try, not with the
             # operation, because the operation is forgotten when its sample ends. The
             # question's record must name the try that asked for as long as the record
@@ -3908,7 +3979,9 @@ def _run_key(named: bool, key: str) -> str:
 
 
 @asynccontextmanager
-async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
+async def _channel_waiting(
+    held: Held, run: Run, may_ask: anyio.Event | None
+) -> AsyncGenerator[None]:
     # `human()` is about to wait on its own channel, a team's review tool: the
     # judging waits on a person. One check, made here with nothing awaited
     # before the wait is counted, decides whether the channel is asked: not if
@@ -3919,6 +3992,9 @@ async def _channel_waiting(held: Held, run: Run) -> AsyncGenerator[None]:
     # attempt's judging, `_end_run_judgings` by the run's key. So whatever
     # order an end and the judging's own awaits come in, no channel is asked,
     # or left waiting, once its run, sample or attempt has ended.
+    if may_ask is not None:
+        # calls of the same reply, judged at once, are asked about in turn
+        await may_ask.wait()
     judging = _JUDGING.get()
     in_run = _RUN_JUDGING.get()
     ended = _run_over(held, run)
@@ -4234,6 +4310,49 @@ def _ended(
 def _ends(decision: Decision | None) -> bool:
     # an escalate nobody took has already been turned into a terminate
     return decision is not None and decision.action == "terminate"
+
+
+def _begun(held: Held, step: Step) -> StageOutcome:
+    # the outcome of a step whose judging begins, known once it is judged or its
+    # attempt is stopped
+    call = step.call.id if isinstance(step, BeforeToolCall | AfterToolCall) else None
+    outcome = StageOutcome(stage(step), call)
+    held.tried.stages.append(outcome)
+    return outcome
+
+
+def _warn_of_failures(undecided: Sequence[_CallJudging]) -> None:
+    # The calls after the one a reply was decided at. What the reply comes to
+    # doesn't tell of a failure at one of them, so the sidecar's own log does.
+    for call in undecided:
+        if isinstance(call.failure, Exception):
+            logger.warning(
+                "The sentinel failed on the call to %s. An earlier call of the same reply had decided it, so the failure changes nothing.",
+                call.step.call.function,
+                exc_info=call.failure,
+            )
+
+
+@contextmanager
+def _judging_timed(held: Held) -> Generator[None]:
+    # The client waits on its model call while the block judges, whether or not
+    # the judging fails, until the call is answered "pending review". The time a
+    # person takes, and any judging after that, is not time the client spent
+    # waiting on the call. Calls judged at once are one block, since the client
+    # waits for them together.
+    judging = _JUDGING.get()
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        ended = time.monotonic()
+        if held.attempt is not None:
+            if judging is not None and judging.answered_pending_at is not None:
+                ended = min(ended, judging.answered_pending_at)
+            held.attempt.judging_time += max(0.0, ended - started)
+        else:
+            # a call no eval follows, for its end in the record log
+            held.tried.judging_time += ended - started
 
 
 def _model(provider: str, model: str) -> str:

@@ -194,7 +194,7 @@ There are five entry types:
 | `review` | When a question for a person is asked, and again when it ends. | `id`, `try_number`, `asked`; then `decision`, `reason`, `answered`, `resolution`, `cause` and `resolved`. A question asked through a channel has `channel`, and `try_number` null. |
 | `end` | Once, when a call (or an eval's retry of it) has ended and the sentinel has finished with it. | `state` and the fields below. |
 
-Statuses and reasons have the meanings that [The Transcript](transcript.qmd#statuses) describes, and stages the meanings that [Stages](stages.qmd) describes.
+Statuses and reasons have the meanings that [The Transcript](transcript.qmd#statuses) describes, and stages the meanings that [Stages](stages.qmd) describes. The server checks the tool calls of one reply at the same time, so the entries about them can come in any order. Match them by `step_id`.
 
 ### start
 

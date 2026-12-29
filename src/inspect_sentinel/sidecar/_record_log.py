@@ -753,7 +753,7 @@ def end_fields(
 
 
 class LoggedRecorder:
-    """Keeps what the runner records in a `ListRecorder`, as the sidecar does without a record log, and hands each record on to be written as an entry as soon as it is kept."""
+    """Keeps what the runner records in a `ListRecorder`, and hands each record on as soon as it is kept, as to be written as an entry of the record log."""
 
     takes_times = True
 
