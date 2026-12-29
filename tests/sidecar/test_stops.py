@@ -15,11 +15,20 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
+from inspect_sentinel._context import Context
+from inspect_sentinel._decorators import protocol
+from inspect_sentinel._report import Decision, Escalations
+from inspect_sentinel._step import BeforeToolCall
+from inspect_sentinel._types import Protocol
 from inspect_sentinel.sidecar import Answer, Handler, Pass, Refuse, Request, _state
 from inspect_sentinel.sidecar._serve import handler_from_options
+from inspect_sentinel.sidecar._state import MemoryState
+from inspect_sentinel.sidecar._stops import StopsFolder
+from tests.sidecar._cli import serve_handler
 from tests.sidecar._traffic import (
     holding,
     inspect_headers,
@@ -31,6 +40,10 @@ from tests.sidecar._traffic import (
 )
 
 _SESSION = "x-agent-session"
+
+# how long a server process may take over a step, which on a busy machine is a
+# minute, before the test takes it to hang, in seconds
+_HANGS = 300
 _ENDED = Refuse(400, "A sentinel ended this session at the call to get_weather.")
 _SAMPLE_ENDED = Refuse(400, "A sentinel ended this sample at the call to get_weather.")
 
@@ -72,8 +85,16 @@ async def _stop_named_by_header(server: Handler) -> None:
 
 
 async def _stop_named_by_nothing(server: Handler) -> None:
+    await _pass_first_turn(server)
+    await _stop_second_turn(server)
+
+
+async def _pass_first_turn(server: Handler) -> None:
     await server.request(request("a"))
     assert await server.reply(reply(message(weather("Oslo")), id="a")) == Pass()
+
+
+async def _stop_second_turn(server: Handler) -> None:
     await server.request(request("b", then=ran("Oslo", "rain")))
     ended = await server.reply(reply(message(weather("Tokyo", "toolu_2")), id="b"))
     assert ended == _ENDED
@@ -88,6 +109,24 @@ async def _stop_named_by_an_eval(server: Handler) -> None:
 _AGAIN = {"type": "text", "text": "Please try again."}
 _ASKED, _RESULT = ran("Oslo", "rain")
 
+_LATER_TURNS = [
+    request("c", then=[_ASKED, _RESULT, {"role": "user", "content": [_AGAIN]}]),
+    # with the user's next message beside the last results
+    request(
+        "d",
+        then=[_ASKED, {**_RESULT, "content": [*_RESULT["content"], _AGAIN]}],
+    ),
+]
+
+# What a server of version 1 wrote for each kind of session below. A stop is found by
+# its key, mark and digests, so a change to how any of them is made needs another
+# version, and a way to read this one.
+_WRITTEN = """\
+{"version":1,"time":"2026-12-29T09:44:02.287864Z","run":"header:session-1","status":400,"message":"A sentinel ended this session at the call to get_weather.","attempt":"","attempt_number":0}
+{"version":1,"time":"2026-12-29T09:44:02.362057Z","run":"opening:997d12604ce8722e","status":400,"message":"A sentinel ended this session at the call to get_weather.","attempt":"","attempt_number":0,"mark":"479b3f10c7b8247443580bd2d3131c93c09c70159719cb14ed51362893a28824","last":{"at":2,"before":"dc37d5cd6ab7ec09ad4ad879cefb87be50dc345c3c8c02d5640e708cba7f41e3","fields":"7397806195ce8fca2d12d2e0faf3161cb9e4e6f97152698ea06020fce8e27118","size":1,"blocks":"19264d921a0e311b6e543c0e140afff18056dbaa7cf293277be6017225f557fa"}}
+{"version":1,"time":"2026-12-29T09:44:02.430204Z","run":"sample:sample-1","status":400,"message":"A sentinel ended this sample at the call to get_weather.","eval_id":"eval_789","attempt":"attempt_1","attempt_number":1}
+"""
+
 # each kind of session: how one is stopped, what it sends next, and what it is told
 _KINDS: list[Any] = [
     pytest.param(
@@ -98,14 +137,7 @@ _KINDS: list[Any] = [
     ),
     pytest.param(
         _stop_named_by_nothing,
-        [
-            request("c", then=[_ASKED, _RESULT, {"role": "user", "content": [_AGAIN]}]),
-            # with the user's next message beside the last results
-            request(
-                "d",
-                then=[_ASKED, {**_RESULT, "content": [*_RESULT["content"], _AGAIN]}],
-            ),
-        ],
+        _LATER_TURNS,
         _ENDED,
         id="named by nothing",
     ),
@@ -116,6 +148,19 @@ _KINDS: list[Any] = [
         id="named by an eval",
     ),
 ]
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    # what the state tells the time by, for a test to move on
+    now = [0.0]
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+    monkeypatch.setattr(_state, "time", Clock)
+    return now
 
 
 @pytest.mark.anyio
@@ -129,14 +174,7 @@ async def test_a_stop_is_never_too_old_to_hold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    now = [0.0]
-
-    class Clock:
-        @staticmethod
-        def monotonic() -> float:
-            return now[0]
-
-    monkeypatch.setattr(_state, "time", Clock)
+    now = _clock(monkeypatch)
     server = _server(tmp_path)
     await stop(server)
 
@@ -149,6 +187,123 @@ async def test_a_stop_is_never_too_old_to_hold(
 
     assert [await server.request(asked) for asked in later] == [told] * len(later)
     assert await server.request(request("e", "Something else")) == Pass()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("later", "told"), [pytest.param(*kind.values[1:], id=kind.id) for kind in _KINDS]
+)
+async def test_a_stop_holds_for_a_server_of_a_later_release(
+    later: Sequence[Request], told: Refuse, tmp_path: Path
+) -> None:
+    (tmp_path / "1.jsonl").write_text(_WRITTEN)
+
+    server = await holding(_server(tmp_path))
+
+    assert [await server.request(asked) for asked in later] == [told] * len(later)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("restarted", [False, True], ids=["expired", "restarted"])
+async def test_a_conversation_is_stopped_though_its_server_forgot_its_turns(
+    restarted: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # nothing names it, and the turn that shows it goes on was passed before the
+    # server restarted, or longer than `--sample-expiry` ago
+    now = _clock(monkeypatch)
+    server = _server(tmp_path)
+    await _pass_first_turn(server)
+    if restarted:
+        server = _server(tmp_path)
+    else:
+        now[0] += 2 * 24 * 60 * 60
+
+    await _stop_second_turn(server)
+
+    for one in (server, _server(tmp_path)):
+        told = [await one.request(asked) for asked in _LATER_TURNS]
+        assert told == [_ENDED] * len(_LATER_TURNS)
+        assert await one.request(request("e", "Something else")) == Pass()
+
+
+@protocol
+def ends_once_let_go(asked: anyio.Event, let_go: anyio.Event) -> Protocol:
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        asked.set()
+        await let_go.wait()
+        return Decision.terminate("No.")
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kept", [False, True], ids=["in memory", "in a folder"])
+async def test_a_stop_holds_for_the_run_that_expiry_put_in_its_runs_place(
+    kept: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = _clock(monkeypatch)
+    asked, let_go = anyio.Event(), anyio.Event()
+    server = Handler(
+        ends_once_let_go(asked, let_go),
+        run_header=_SESSION,
+        state=MemoryState(stops=StopsFolder(tmp_path) if kept else None),
+    )
+    told: list[Answer] = []
+
+    async def judged() -> None:
+        told.append(await server.reply(reply(message(weather("Tokyo")))))
+
+    await _ask(server, "session-1")
+    async with anyio.create_task_group() as group:
+        group.start_soon(judged)
+        await asked.wait()
+        # it is judged for longer than a session is kept, as by a person, and
+        # the session asks again meanwhile
+        now[0] += 2 * 24 * 60 * 60
+        assert await _ask(server, "session-1", "y") == Pass()
+        let_go.set()
+
+    assert told == [_ENDED]
+    assert await _ask(server, "session-1", "z") == _ENDED
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", ["get\ud800weather", "w" * 1_000_000])
+async def test_a_stop_holds_whatever_the_call_is_named(
+    name: str, tmp_path: Path
+) -> None:
+    # the model names the calls, and the message of a stop names the call
+    server = _server(tmp_path)
+    await _ask(server, "session-1")
+    told = await server.reply(reply(message(weather("Tokyo") | {"name": name})))
+
+    assert isinstance(told, Refuse)
+    assert told.message.startswith("A sentinel ended this session at the call to ")
+    for one in (server, _server(tmp_path)):
+        assert await _ask(one, "session-1") == told
+    [stops] = tmp_path.iterdir()
+    assert stops.stat().st_size < 1000
+
+
+@pytest.mark.anyio
+async def test_a_stop_takes_no_more_room_for_a_longer_entry(tmp_path: Path) -> None:
+    server = _server(tmp_path)
+    await _pass_first_turn(server)
+    texts = [{"type": "text", "text": f"Part {n}."} for n in range(1000)]
+    then = [_ASKED, {**_RESULT, "content": [*_RESULT["content"], *texts]}]
+    await server.request(request("b", then=then))
+    ended = await server.reply(reply(message(weather("Tokyo", "toolu_2")), id="b"))
+
+    assert ended == _ENDED
+    [stops] = tmp_path.iterdir()
+    assert stops.stat().st_size < 1000
+    # and the entry with one more, or another, is told from it
+    then[1]["content"].append(_AGAIN)
+    assert await _server(tmp_path).request(request("c", then=then)) == _ENDED
+    then[1]["content"][500] = _AGAIN
+    assert await _server(tmp_path).request(request("d", then=then)) == Pass()
 
 
 @pytest.mark.anyio
@@ -233,6 +388,44 @@ async def test_a_stop_that_cant_be_written_lets_nothing_go_on_until_it_is(
 
 
 @pytest.mark.anyio
+async def test_a_server_goes_on_keeping_stops_once_its_file_is_deleted(
+    tmp_path: Path,
+) -> None:
+    # as an operator does to let sessions go on, but with the server running
+    server = _server(tmp_path)
+    assert await _stop(server, "session-1") == _ENDED
+    [stops] = tmp_path.iterdir()
+    stops.unlink()
+
+    assert await _stop(server, "session-2") == _ENDED
+
+    assert await _ask(server, "session-3") == Pass()
+    assert await _ask(_server(tmp_path), "session-2") == _ENDED
+
+
+@pytest.mark.anyio
+async def test_stops_are_read_from_a_file_of_any_name(tmp_path: Path) -> None:
+    # as a log rotation, or a copy made by hand, leaves one
+    await _stop(_server(tmp_path), "session-1")
+    [stops] = tmp_path.iterdir()
+    stops.rename(tmp_path / f"{stops.name}.1")
+
+    assert await _ask(_server(tmp_path), "session-1") == _ENDED
+
+
+def test_an_empty_name_is_no_folder(tmp_path: Path) -> None:
+    # as from a variable that isn't set, and not the working folder
+    config = tmp_path / "sentinel.json"
+    config.write_text(
+        json.dumps({"sentinel": _SENTINEL, "server": {"stops_folder": ""}})
+    )
+
+    for given in (["--stops-folder", ""], []):
+        with pytest.raises(ValueError, match="folder has no name"):
+            serve_handler("--sentinel", str(config), *given)
+
+
+@pytest.mark.anyio
 async def test_a_first_start_begins_with_no_stops(tmp_path: Path) -> None:
     assert await _ask(_server(tmp_path), "session-1") == Pass()
 
@@ -277,14 +470,27 @@ def _cant_be_read(folder: Path) -> str:
     return "1.jsonl"
 
 
+def _holds_something_else(folder: Path) -> str:
+    (folder / "notes.txt").write_text("Session 1 was stopped by mistake.\n")
+    return "notes.txt: line 1 "
+
+
 def _missing(folder: Path) -> str:
     folder.rmdir()
     return str(folder)
 
 
 @pytest.mark.parametrize(
-    "spoil", [_breaks_a_line, _of_a_later_version, _cant_be_read, _missing]
+    "spoil",
+    [
+        _breaks_a_line,
+        _of_a_later_version,
+        _holds_something_else,
+        _cant_be_read,
+        _missing,
+    ],
 )
+@pytest.mark.timeout(2 * _HANGS)
 def test_a_server_that_cant_read_every_stop_doesnt_start(
     spoil: Callable[[Path], str], tmp_path: Path
 ) -> None:
@@ -293,8 +499,8 @@ def test_a_server_that_cant_read_every_stop_doesnt_start(
     names = spoil(folder)
 
     with _serving(tmp_path, folder) as server:
-        server.process.wait(timeout=60)
-        server.ended.wait(60)
+        server.process.wait(timeout=_HANGS)
+        server.ended.wait(_HANGS)
 
     assert server.process.returncode == 1
     assert names in "".join(server.log)
@@ -321,13 +527,14 @@ def test_a_server_that_may_not_use_the_folder_doesnt_start(
     assert raised.value.filename == str(tmp_path / name)
 
 
+@pytest.mark.timeout(4 * _HANGS)
 def test_a_server_killed_as_it_stops_a_session_holds_the_stop_once_it_listens(
     tmp_path: Path,
 ) -> None:
     folder = tmp_path / "stops"
     folder.mkdir()
     with _serving(tmp_path, folder) as server:
-        server.listens.wait(60)
+        server.listens.wait(_HANGS)
         assert server.call("judge_request", "session-1")["action"] == "pass"
         assert server.call("judge_reply", "session-1")["status"] == 400
         server.process.kill()
@@ -344,7 +551,7 @@ def test_a_server_killed_as_it_stops_a_session_holds_the_stop_once_it_listens(
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=5)
         os.close(reading)
-        server.listens.wait(60)
+        server.listens.wait(_HANGS)
 
         assert server.call("judge_request", "session-1")["status"] == 400
         assert server.call("judge_request", "session-2")["action"] == "pass"
@@ -386,7 +593,7 @@ class _Serving:
         answered = httpx.post(
             f"http://127.0.0.1:{self.port}/proxy/v1",
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            timeout=30,
+            timeout=_HANGS,
         )
         return answered.json()["result"]
 
@@ -430,7 +637,7 @@ def _serving(at: Path, folder: Path, port: int = 0) -> Generator[_Serving]:
 
 def _opened_by_its_reader(fifo: Path, server: _Serving) -> int:
     # the writing end, which opens once the server has opened the other to read
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + _HANGS
     while True:
         try:
             return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)

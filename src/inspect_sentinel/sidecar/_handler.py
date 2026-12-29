@@ -161,7 +161,6 @@ from ._state import (
     Attempt,
     Conversation,
     Dropped,
-    EndedOn,
     Held,
     Made,
     MemoryState,
@@ -221,6 +220,10 @@ MAX_RESULT_WAIT = 30.0
 _RESULT_POLL = 0.05
 
 _MAX_CONSECUTIVE_REJECTIONS = 3
+
+_MAX_WHERE = 200
+"""The most of where a sentinel ended a run, in characters, that its clients are told and that its stop keeps."""
+
 COLLECT_EVERY = 64_000_000
 """How many bytes of requests and replies the handler judges before it has Python's garbage collector run in full. Python counts objects, and not their size, so a few calls of megabytes each, held by a few thousand objects, would not have it run."""
 
@@ -2870,13 +2873,18 @@ class Handler:
             )
         )
         last = digests[-1] if digests else None
+        # The marks are of what this server passed on, since it started, in a run
+        # that hasn't expired. A turn from before that shows in the request.
+        answered = any(mark in run.answered for mark in marks[:-1]) or any(
+            isinstance(message, ChatMessageAssistant) for message in client
+        )
         held = Held(
             run=run_key,
             conversation=conversation_key,
             named=named,
             by_header=by_header is not None,
             sample_attempt=sample_attempt,
-            answered=any(mark in run.answered for mark in marks[:-1]),
+            answered=answered,
             model=_step_model(request.provider, request.model, sample),
             format=request_format(request.provider, request.body, request.format),
             recorder=await self._state.recorder(request.id),
@@ -2886,7 +2894,7 @@ class Handler:
             proxy=proxy,
             store=store,
             attempt=attempt,
-            last=last,
+            last=last.whole() if last is not None else None,
             request=None if named or by_header is not None else request,
             binding=binding,
             message_keys=message_keys,
@@ -3986,7 +3994,12 @@ class Handler:
         held.exchange.ended = True
         # an eval's run is one of its samples; any other is an agent's session
         ended = "sample" if held.named else "session"
-        refusal = Refuse(400, f"A sentinel ended this {ended} {where}.")
+        # `where` can name a call, and the model names those: with more than a
+        # name's worth of text, or with half a surrogate pair, which can't be
+        # encoded and so neither sent nor written
+        where = where if len(where) <= _MAX_WHERE else f"{where[:_MAX_WHERE]}…"
+        message = f"A sentinel ended this {ended} {where}."
+        refusal = Refuse(400, message.encode(errors="replace").decode())
         stop = partial(
             Stop, run=held.run, status=refusal.status, message=refusal.message
         )
@@ -3996,13 +4009,13 @@ class Handler:
             # which nobody waits for
             if held.sample_attempt != run.attempt:
                 return refusal
-            run.refusal = refusal
-            self._state.keep_stop(
+            self._keep_stop(
+                run,
                 stop(
                     eval_id=run.eval_id,
                     attempt=run.attempt,
                     attempt_number=run.attempt_number,
-                )
+                ),
             )
             self._end_run_judgings(held.run, refusal)
             ended = held.proxy.inspect
@@ -4023,23 +4036,20 @@ class Handler:
         if held.by_header:
             # a run a header names ends whole too: every conversation of it,
             # such as a subagent's, or one compacted to a new opening
-            run.refusal = refusal
-            self._state.keep_stop(stop())
+            self._keep_stop(run, stop())
             self._end_run_judgings(held.run, refusal)
             for conversation in run.conversations.values():
                 conversation.rejected.clear()
                 conversation.edited.clear()
             return refusal
         if held.answered:
-            run.ended_at[held.mark] = refusal
             last = None
             if held.sent > 0 and held.last is not None:
                 at, before = held.sent - 1, held.marks[held.sent - 1]
-                run.ended_on.append(EndedOn(at, before, held.last, refusal))
                 last = LastEntry(at=at, before=before, **held.last._asdict())
-            self._state.keep_stop(stop(mark=held.mark, last=last))
-        # A run no eval names, ended before any reply in its
-        # conversation was passed on, is not remembered as ended. Its
+            self._keep_stop(run, stop(mark=held.mark, last=last))
+        # A run no eval names, ended in a conversation that holds no turn of
+        # the model's, is not remembered as ended. Its
         # conversation is still only how it opens, which is all another
         # conversation with the same key has too, and nothing tells them apart.
         # Other conversations with the same key go on, and still need their
@@ -4050,6 +4060,12 @@ class Handler:
             if (point.sent, point.mark) == (held.sent, held.mark):
                 point.added = False
         return refusal
+
+    def _keep_stop(self, run: Run, stop: Stop) -> None:
+        # the run that was judged, which other exchanges may still hold, and the
+        # one kept now
+        run.end(stop)
+        self._state.keep_stop(stop)
 
 
 def _withhold_ended(
@@ -4430,7 +4446,7 @@ def _ended(
         if ended.at >= len(marks) or marks[ended.at] != ended.before:
             continue
         if ended.at < len(digests) and (now := digests[ended.at]) is not None:
-            if grows(now, ended.digest):
+            if grows(now, ended.entry):
                 return ended.refusal
     return None
 

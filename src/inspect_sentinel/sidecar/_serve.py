@@ -522,7 +522,7 @@ def _option_defaults(settings: ServerSettings, base: Path) -> dict[str, Any]:
     for name, value in tls.items():
         # a file the stanza names is found beside the configuration file
         given[f"tls_{name}"] = value if name == "post_quantum" else str(base / value)
-    if "stops_folder" in given:
+    if given.get("stops_folder"):
         given["stops_folder"] = str(base / given["stops_folder"])
     return given
 
@@ -699,6 +699,9 @@ def handler_from_options(
             "No sample runs in a sentinel server, so what it reaches for there, such as `sandbox()`, `store()` or `transcript()`, isn't the eval's. "
             "Take it out of this server's sentinel, or make it portable."
         )
+    if stops_folder == "":
+        # which would be the working folder
+        raise ValueError("The stops folder has no name.")
     return Handler(
         built,
         host=SidecarHost(

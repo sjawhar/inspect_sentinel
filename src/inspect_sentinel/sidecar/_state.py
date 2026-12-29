@@ -26,7 +26,7 @@ from ._record_log import Where
 from ._registration import RegisteredTask
 from ._review import Review
 from ._stops import Stop, StopsFolder
-from ._wire import Amendment, Edited, EntryDigest, Format, Offered, Turn
+from ._wire import Amendment, Edited, Format, Offered, Turn, WholeEntry
 
 V = TypeVar("V")
 
@@ -681,6 +681,21 @@ class Run:
     )
     """For a run an eval names, the model's own calls that a decision acted on, by the conversation each was made in and its call id, each in the format its request was written in. The eval holds each with its id and function only, and each later request has the model's own call put back."""
 
+    def end(self, stop: Stop) -> None:
+        """End the run, or the conversation of it that the stop is of. A stop that it already has changes nothing."""
+        refusal = Refuse(stop.status, stop.message)
+        if stop.mark is not None:
+            if stop.mark in self.ended_at:
+                return
+            self.ended_at[stop.mark] = refusal
+            if (last := stop.last) is not None:
+                entry = WholeEntry(last.fields, last.size, last.blocks)
+                self.ended_on.append(EndedOn(last.at, last.before, entry, refusal))
+        elif stop.attempt_number >= self.attempt_number:
+            # a stop of an earlier attempt at the sample ends nothing of a later
+            self.refusal, self.eval_id = refusal, stop.eval_id
+            self.attempt, self.attempt_number = stop.attempt, stop.attempt_number
+
 
 @dataclass(frozen=True)
 class EndedOn:
@@ -690,7 +705,7 @@ class EndedOn:
     """How many entries come before it."""
     before: str
     """The mark of those entries."""
-    digest: EntryDigest
+    entry: WholeEntry
     """The entry, as its mark was taken of it, in digests."""
     refusal: Refuse
     """What a request that adds to it is refused with."""
@@ -709,7 +724,7 @@ class Held:
     sample_attempt: str
     """The attempt at the sample an eval names, or `""`."""
     answered: bool
-    """Whether the request continues one whose reply was passed on, so that it holds a turn the model wrote."""
+    """Whether the request holds a turn of the model's: it continues one whose reply was passed on, or has an assistant's turn from before the server started or the run expired."""
     model: str
     format: Format
     """The API the request is written in, which later requests of the conversation are too."""
@@ -729,7 +744,7 @@ class Held:
     """The attempt at the request, for an eval that names its requests."""
     exchange: Exchange = field(default_factory=Exchange)
     """What was decided so far during the exchange, for an Inspect eval's judgment of it."""
-    last: EntryDigest | None = None
+    last: WholeEntry | None = None
     """For a run no eval names, the last entry the client sent, as its mark was taken of it, in digests, or None for a request with none, or whose last entry nothing can be added to."""
     request: Request | None = None
     """For a run no eval names, the request as the client sent it, so that a run ended meanwhile by another exchange refuses its reply when it continues the ended conversation with blocks added to its last entry."""
@@ -797,11 +812,11 @@ class State(Protocol):
         ...
 
     def keep_stop(self, stop: Stop) -> None:
-        """Keep a stop for good, so that the run stays ended once its state has expired and after a restart, where the state is set up to. Nothing comes between a stop and its keeping, so this is not async."""
+        """End the run now kept under the stop's key, which is another than the one judged if that expired meanwhile, and keep the stop for good, so that the run stays ended once its state has expired and after a restart, where the state is set up to. Nothing comes between a stop and its keeping, so this is not async."""
         ...
 
     def stops_kept(self) -> bool:
-        """Whether every stop is kept where a crash can't lose it, once any that isn't has been tried again. Nobody is told of a stop until it is."""
+        """Whether every stop is kept where a crash can't lose it, once any that isn't has been tried again. No request or reply is answered with a stop until it is."""
         ...
 
     async def hold(self, id: str, held: Held) -> None:
@@ -1020,6 +1035,9 @@ class MemoryState:
         return run
 
     def keep_stop(self, stop: Stop) -> None:
+        run = self._runs.peek(stop.run)
+        if run is not None:
+            run.end(stop)
         if self._stops_folder is not None:
             self._stops.setdefault(stop.run, []).append(stop)
             self._stops_folder.keep(stop)
@@ -1212,16 +1230,8 @@ class MemoryState:
 def _run_of(stops: Sequence[Stop]) -> Run:
     run = Run(only_end=True)
     for stop in stops:
-        refusal = Refuse(stop.status, stop.message)
-        if stop.mark is not None:
-            run.ended_at[stop.mark] = refusal
-            if (last := stop.last) is not None:
-                digest = EntryDigest(last.fields, last.blocks)
-                run.ended_on.append(EndedOn(last.at, last.before, digest, refusal))
-        elif stop.attempt_number >= run.attempt_number:
-            # the sample's latest attempt, whichever server's file has it
-            run.refusal, run.eval_id = refusal, stop.eval_id
-            run.attempt, run.attempt_number = stop.attempt, stop.attempt_number
+        # in whatever order the servers' files have them
+        run.end(stop)
     return run
 
 

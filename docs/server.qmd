@@ -145,11 +145,13 @@ python -m inspect_sentinel.sidecar --sentinel sentinel.yaml \
 ```
 
 -   **A stop is on disk before the client is told of it.** The same goes for an eval's sample that a sentinel ended. If the server can't write a stop, for example because the disk is full, it answers every model request with status 503 until it can. It tries again at each request, so you don't need to restart it.
--   **The server reads the folder before it starts listening.** It doesn't start if the folder is missing, if it can't read or write the folder, or if a file there holds anything but stops. The one exception is a last line that a crash cut short, which it skips with a warning: no client was told of that stop.
+-   **The server reads the folder before it starts listening.** It doesn't start if the folder is missing, if it can't read or write the folder, or if a file there holds anything but stops, so keep nothing else in it. The one exception is a last line that a crash cut short, which it skips with a warning: no client was told of that stop.
 -   **Servers can share the folder.** Each writes files of its own, named `<id>.jsonl`, and reads everyone's when it starts. A running server doesn't see the stops that another makes, so send all requests of a session to the same server. When you change the number of servers, or which server a session goes to, restart them all.
--   **A stop has no time limit.** The server never deletes one, so don't let a log rotation tool clean up the folder. To let sessions go on, stop the servers and delete the files that hold their stops.
+-   **A stop has no time limit.** The server never deletes one, so don't let a log rotation tool clean up the folder. A stop takes up to about 500 bytes, and a server reads 100,000 of them in about a second as it starts. To let sessions go on, stop the servers and delete the files that hold their stops.
 
 Only stops are kept: monitors' state and the rest of a session are still lost in a restart.
+
+If no request header names an agent's sessions (`--agent-session-header`), a session stopped at the model's first reply isn't kept, with or without a folder. All that the server knows of it is how it opens, and another agent's session may open the same way. The sentinel judges the next such request as usual.
 
 ### Results {#agent-results}
 

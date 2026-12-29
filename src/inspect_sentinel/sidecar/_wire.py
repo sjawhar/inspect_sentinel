@@ -994,6 +994,21 @@ class EntryDigest(NamedTuple):
     blocks: list[str]
     """A digest of each of its content blocks, in order."""
 
+    def whole(self) -> WholeEntry:
+        """The entry in digests of one length, however many blocks it holds."""
+        return WholeEntry(self.fields, len(self.blocks), _digest(self.blocks))
+
+
+class WholeEntry(NamedTuple):
+    """An entry that an ended run keeps, to know it again by."""
+
+    fields: str
+    """`EntryDigest.fields`."""
+    size: int
+    """How many content blocks it holds."""
+    blocks: str
+    """One digest of them all, in order."""
+
 
 def entry_digests(
     provider: str, body: bytes, format: Format | None = None, *, last: bool = False
@@ -1028,15 +1043,15 @@ def entry_digests(
     return digests
 
 
-def grows(now: EntryDigest, then: EntryDigest) -> bool:
+def grows(now: EntryDigest, then: WholeEntry) -> bool:
     """Whether the entry `now` is the entry `then` with content blocks added after its own.
 
     A client may add the user's next message to the one that holds the last results, as Claude Code does, rather than send it as a message of its own. Everything else about the entry must be as it was, and its own blocks must come first, unchanged, as its mark was taken of them.
     """
     return (
         now.fields == then.fields
-        and len(now.blocks) > len(then.blocks)
-        and now.blocks[: len(then.blocks)] == then.blocks
+        and len(now.blocks) > then.size
+        and _digest(now.blocks[: then.size]) == then.blocks
     )
 
 

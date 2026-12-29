@@ -26,8 +26,10 @@ class LastEntry(BaseModel):
     """The mark of those entries."""
     fields: str
     """A digest of the entry without its content."""
-    blocks: list[str]
-    """A digest of each of its content blocks, in order."""
+    size: int
+    """How many content blocks it holds."""
+    blocks: str
+    """One digest of them all, in order."""
 
 
 class Stop(BaseModel):
@@ -36,7 +38,7 @@ class Stop(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     version: Literal[1] = 1
-    """The form of the line. A server doesn't start on a line of a form it doesn't know."""
+    """The form of the line, and how its key, its mark and its digests are made. A stop is found by them, so a server that makes any of them another way needs a new version. A server doesn't start on a line of a version it doesn't know."""
     time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     """When the run was stopped, for whoever reads the file."""
     run: str
@@ -73,19 +75,19 @@ class StopsFolder:
             OSError: If the folder or a file in it can't be read, or the folder can't be written to.
             ValueError: If a line isn't a stop, other than a file's last line where it was cut short.
         """
-        self.stops = [
-            stop
-            for file in sorted(folder.iterdir())
-            if file.suffix == ".jsonl"
-            for stop in _read(file)
-        ]
+        # whatever they are named, since one renamed may hold stops too
+        self.stops = [stop for file in sorted(folder.iterdir()) for stop in _read(file)]
         if not os.access(folder, os.W_OK | os.X_OK):
             raise PermissionError(
                 errno.EACCES, "The stops folder can't be written to", str(folder)
             )
-        self._file = folder / f"{uuid4().hex}.jsonl"
-        self._size = 0
+        self._folder = folder
         self._unwritten = b""
+        self._begin()
+
+    def _begin(self) -> None:
+        self._file = self._folder / f"{uuid4().hex}.jsonl"
+        self._size = 0
 
     def keep(self, stop: Stop) -> None:
         """Write a stop, and wait until it is on disk. One that can't be written waits for `kept` to try again."""
@@ -110,8 +112,10 @@ class StopsFolder:
         return True
 
     def _write(self) -> None:
-        # Opened for each write. A file that was deleted since is then an error,
-        # where one held open would go on taking stops that no server will read.
+        # Opened for each write, since a file held open goes on taking stops after
+        # it is deleted, and no server will read them. Another then follows it.
+        if self._size > 0 and not self._file.exists():
+            self._begin()
         first = self._size == 0
         file = os.open(self._file, os.O_WRONLY | (os.O_CREAT if first else 0), 0o600)
         try:
@@ -126,7 +130,7 @@ class StopsFolder:
             os.close(file)
         if first:
             # the file's name is on disk only once its folder is
-            folder = os.open(self._file.parent, os.O_RDONLY)
+            folder = os.open(self._folder, os.O_RDONLY)
             try:
                 os.fsync(folder)
             finally:
