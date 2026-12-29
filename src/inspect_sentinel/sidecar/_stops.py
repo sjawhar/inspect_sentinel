@@ -75,8 +75,10 @@ class StopsFolder:
             OSError: If the folder or a file in it can't be read, or the folder can't be written to.
             ValueError: If a line isn't a stop, other than a file's last line where it was cut short.
         """
-        # whatever they are named, since one renamed may hold stops too
-        self.stops = [stop for file in sorted(folder.iterdir()) for stop in _read(file)]
+        # whatever they are named, since one renamed may hold stops too, but not
+        # the folders there, such as `lost+found`
+        files = [file for file in sorted(folder.iterdir()) if not file.is_dir()]
+        self.stops = [stop for file in files for stop in _read(file)]
         if not os.access(folder, os.W_OK | os.X_OK):
             raise PermissionError(
                 errno.EACCES, "The stops folder can't be written to", str(folder)

@@ -394,6 +394,50 @@ async def test_no_text_of_a_judged_call_waits_for_the_garbage_collector(
         assert await left_to_the_collector(judge, _RESULT) == []
 
 
+@protocol
+def fails_once_cancelled() -> Protocol:
+    """Fail when the judging is cancelled, as a sentinel that cleans up may."""
+
+    async def decide(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class() as ex:
+            raise RuntimeError("The rule broke.") from ex
+
+    return decide
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("evals", [False, True], ids=["an agent's", "an eval's"])
+async def test_no_text_of_a_call_whose_caller_went_away_waits_for_the_garbage_collector(
+    evals: bool,
+) -> None:
+    handler = await holding(Handler(fails_once_cancelled()))
+
+    async def judge(n: int) -> None:
+        asked = request(
+            f"x{n}", f"{n} {_RESULT}", sample=f"sample-{n}" if evals else None
+        )
+
+        caller = anyio.CancelScope()
+
+        async def cut_off() -> None:
+            await anyio.wait_all_tasks_blocked()
+            caller.cancel()
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(cut_off)
+            # an agent's call is judged in its caller's own task, which then fails
+            with caller, contextlib.suppress(RuntimeError):
+                await handler.request(asked)
+        await anyio.wait_all_tasks_blocked()
+
+    async with handler.serving():
+        assert await left_to_the_collector(judge, _RESULT) == []
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("release", ["whole", "early"])
 @pytest.mark.parametrize("ends", ["passes", "fails", "is aborted"])
@@ -529,3 +573,33 @@ async def test_what_a_sentinel_leaves_in_cycles_is_bounded_by_the_bytes_judged(
 
     # ten requests come to the bytes, and the one after them has them freed
     assert max(left) == 10
+
+
+@pytest.mark.anyio
+async def test_the_collector_runs_once_for_the_bytes_judged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_handler, "COLLECT_EVERY", 1_000_000)
+    handler = Handler(weather_rule())
+    half = "r" * 50_000
+    ran_in_full: list[int] = []
+
+    def noted(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
+            ran_in_full.append(n)
+
+    n = 0
+    gc.disable()
+    gc.callbacks.append(noted)
+    try:
+        for n in range(30):
+            await handler.request(request(f"x{n}", half))
+            await handler.reply(
+                reply(message({"type": "text", "text": half}), id=f"x{n}")
+            )
+    finally:
+        gc.callbacks.remove(noted)
+        gc.enable()
+
+    # half of the bytes are the replies', and the count then starts again
+    assert ran_in_full == [10, 20]

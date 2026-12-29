@@ -291,8 +291,12 @@ async def test_a_stop_holds_though_its_run_expired_while_it_was_judged(
 
 
 @pytest.mark.anyio
-async def test_a_stop_reopens_no_sample_that_its_eval_ended() -> None:
-    # the eval scores the sample while its last reply is still judged
+async def test_a_stop_reopens_no_sample_that_its_eval_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the eval scores the sample while its last reply is still judged, which
+    # takes until shortly before the server forgets the sample
+    now = _clock(monkeypatch)
     asked, let_go = anyio.Event(), anyio.Event()
     server = await holding(Handler(ends_once_let_go(asked, let_go), eval_results=False))
 
@@ -304,7 +308,10 @@ async def test_a_stop_reopens_no_sample_that_its_eval_ended() -> None:
         group.start_soon(judged)
         await asked.wait()
         assert await server.end_sample("sample-1", "eval_789") == "ended"
+        now[0] += 23 * 60 * 60
         let_go.set()
+    now[0] += 2 * 60 * 60
+    await holding(server)
 
     later = inspect_headers(
         sample_uuid="sample-1", attempt="attempt_2", attempt_number=2
@@ -513,6 +520,16 @@ async def test_stops_are_read_from_a_file_of_any_name(tmp_path: Path) -> None:
     assert await _ask(_server(tmp_path), "session-1") == _ENDED
 
 
+@pytest.mark.anyio
+async def test_a_folder_among_the_stops_is_passed_over(tmp_path: Path) -> None:
+    # as at the root of a disk of its own, where only root can read it
+    (tmp_path / "lost+found").mkdir(0o000)
+
+    await _stop(_server(tmp_path), "session-1")
+
+    assert await _ask(_server(tmp_path), "session-1") == _ENDED
+
+
 def test_an_empty_name_is_no_folder(tmp_path: Path) -> None:
     # as from a variable that isn't set, and not the working folder
     config = tmp_path / "sentinel.json"
@@ -566,7 +583,8 @@ def _of_a_later_version(folder: Path) -> str:
 
 
 def _cant_be_read(folder: Path) -> str:
-    (folder / "1.jsonl").mkdir()
+    # whoever runs the server
+    (folder / "1.jsonl").symlink_to("elsewhere.jsonl")
     return "1.jsonl"
 
 

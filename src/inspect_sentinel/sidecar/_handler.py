@@ -446,6 +446,8 @@ class _Judging:
     """The answer to the exchange that began the judging, set once the judging has finished or has asked a person."""
     error: Exception | None = None
     """The exception the judging raised. The exchange that began the judging raises it."""
+    caller_gone: bool = False
+    """Whether the exchange that began the judging was cut off while it waited for the judging, so that nobody is left to raise `error`."""
     held: Held | None = None
     """For the judging of a reply, the request that the reply answers. If the judging is stopped because nothing is waiting for its exchange, a model call a person was asked about goes back to waiting for a resend, with this request."""
 
@@ -1883,7 +1885,7 @@ class Handler:
                 self._judgings_in_progress.discard(judging)
                 attempt.judgings -= 1
                 self._log_settled(attempt)
-                if judging.answered_pending:
+                if judging.answered_pending or judging.caller_gone:
                     # nobody is left to call `take_error`
                     judging.error = None
                 judging.answerable.set()
@@ -1908,6 +1910,7 @@ class Handler:
             # waiting for this judging. The judging is cancelled, and its task then
             # records that the try produced no result (`_abandoned`).
             if not judging.answered_pending:
+                judging.caller_gone = True
                 judging.scope.cancel()
             raise
         if judging.answered_pending:
