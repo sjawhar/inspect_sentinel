@@ -78,6 +78,8 @@ _REQUESTS: dict[str, tuple[str, str, dict[str, Any]]] = {
                 },
                 *openai_ran("responses", _RESULT),
                 _SEARCH,
+                # given a role, it is also read as part of how the conversation opens
+                _SEARCH | {"role": "developer"},
             ],
         ),
     ),
