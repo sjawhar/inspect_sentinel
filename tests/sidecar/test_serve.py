@@ -1,4 +1,5 @@
 import base64
+import gc
 import inspect
 import io
 import json
@@ -27,7 +28,7 @@ from inspect_sentinel._report import Decision, Escalations, Observation
 from inspect_sentinel._runner import run_monitors
 from inspect_sentinel._step import BeforeToolCall
 from inspect_sentinel._types import Monitor, MonitorGroup, Protocol
-from inspect_sentinel.sidecar import Handler, Refuse
+from inspect_sentinel.sidecar import Handler, Pass, Refuse, _serve
 from inspect_sentinel.sidecar._eval_endpoint import TOKEN_VARIABLE
 from inspect_sentinel.sidecar._inspect_client import judgment
 from inspect_sentinel.sidecar._json_rpc import UNLOGGED
@@ -51,6 +52,7 @@ from tests.sidecar._traffic import (
     holding,
     inspect_headers,
     message,
+    ran,
     reply,
     request,
     settings_of,
@@ -147,6 +149,41 @@ async def test_every_port_with_a_health_check_says_whether_the_record_log_failed
     # the port for proxies, the endpoint for evals' own and the health port
     status = 503 if failed else 200
     assert answered == {8900: status, 8901: status, 8902: status}
+
+
+def test_a_long_conversation_is_read_without_a_stop_for_garbage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python's collector stops the whole server while it walks what it holds. A
+    # conversation this long has it do so tens of times if it runs as often as it
+    # does in any other process.
+    turns = [
+        turn for n in range(400) for turn in ran("Oslo", "Rain. " * 100, f"toolu_{n}")
+    ]
+    long = request(then=turns)
+    stops: list[int] = []
+
+    def noted(phase: str, info: dict[str, int]) -> None:
+        if phase == "start":
+            stops.append(info["generation"])
+
+    async def judges(*_: object) -> None:
+        # in place of listening for a proxy
+        handler = Handler(weather_rule())
+        assert isinstance(await handler.request(request("w")), Pass)
+        gc.collect()
+        gc.callbacks.append(noted)
+        assert isinstance(await handler.request(long), Pass)
+        gc.callbacks.remove(noted)
+
+    monkeypatch.setattr(_serve, "_serve_all", judges)
+    before = gc.get_threshold()
+    try:
+        serve(Handler(weather_rule()))
+    finally:
+        gc.set_threshold(*before)
+
+    assert stops == []
 
 
 def test_defaults_are_one_port_and_a_shared_services_limits() -> None:

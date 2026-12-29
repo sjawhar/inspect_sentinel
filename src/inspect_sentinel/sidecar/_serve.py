@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import io
 import json
 import logging
@@ -901,6 +902,12 @@ def serve(
             max_body_bytes=max_body_bytes,
             headers=envoy_header,
         )
+        # Python looks for reference cycles among its newest objects each time it
+        # holds so many more, 700 on Python 3.12. Reading one long conversation makes
+        # thousands, which are held until it is judged. At that number they are walked
+        # again and again while it is read, and soon count as lasting ones, which
+        # brings on walks of all the server holds, and nothing is served meanwhile.
+        gc.set_threshold(100_000)
         anyio.run(_serve_all, servers, shim, handler, tls)
     except KeyboardInterrupt:
         # a server that stops for Ctrl-C raises it again once it has stopped,
