@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from typing import Any
 
 import anyio
+import anyio.lowlevel
 import pytest
 from inspect_ai.model import (
     ChatMessage,
@@ -416,6 +417,47 @@ async def test_a_reply_undecided_when_the_time_runs_out_is_not_judged(
     # what a later call comes to doesn't count, as one at a time it wasn't judged
     with pytest.raises(JudgingTimeoutError):
         await _answered_after_the_clock(Paris=_until_cancelled, Tokyo=tokyo)
+
+
+async def _stops() -> Decision:
+    return Decision.terminate("lookup of Paris")
+
+
+@pytest.mark.anyio
+# only asyncio has a `task.cancel()`
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+@pytest.mark.parametrize(
+    "paris",
+    [_stops, _uncancellable(Decision.terminate("lookup of Paris"))],
+    ids=["a stop before both", "a stop after both"],
+)
+@pytest.mark.parametrize("turns", range(5))
+async def test_a_task_that_is_cancelled_as_the_time_runs_out_ends_cancelled(
+    paris: Callable[[], Awaitable[Decision]], turns: int
+) -> None:
+    await first_call()
+    handler = await holding(
+        Handler(comes_to(Paris=paris, Tokyo=_slow_to_cancel), judging_timeout=0.2)
+    )
+    await handler.request(request(sample="sample_123"))
+    judging = asyncio.ensure_future(
+        handler.reply(reply(message(weather("Paris"), weather("Tokyo", "toolu_2"))))
+    )
+    await anyio.sleep(0.1)
+    # The event loop is held up until the time has run out, and finds that at its
+    # next turn. The task is cancelled in the turns around it.
+    time.sleep(0.15)
+    for _ in range(turns):
+        await anyio.lowlevel.checkpoint()
+
+    judging.cancel()
+    await asyncio.wait({judging})
+
+    assert judging.cancelled()
+    # the stop holds for what the agent asks next
+    assert await handler.request(request("y", sample="sample_123")) == Refuse(
+        400, "A sentinel ended this sample at the call to get_weather."
+    )
 
 
 @pytest.mark.anyio

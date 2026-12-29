@@ -484,6 +484,8 @@ class _CallJudging:
     """Set once every call before it in the reply is decided, and none ended the run. A person is asked about the call only then."""
     judged: Judged | None = None
     """What the call came to, once judged."""
+    ended: anyio.Event = field(default_factory=anyio.Event)
+    """Set once its judge has ended, however it did."""
     failure: BaseException | None = None
     """What its judging raised, if it did."""
 
@@ -3351,7 +3353,6 @@ class Handler:
         decisions: list[Decision | None] = []
         refusal: Refuse | None = None
         failure: BaseException | None = None
-        decided = False
 
         def read() -> None:
             # Read what the calls came to, as far as they are judged in the
@@ -3359,7 +3360,7 @@ class Handler:
             # nothing. So a stop ends the run as soon as it is decided, before
             # the judges of the later calls have stopped, and whatever cancels
             # this reply's judging from then on, by any means, finds it ended.
-            nonlocal refusal, failure, decided
+            nonlocal refusal, failure
             while unread:
                 this = unread[0]
                 this.may_ask.set()
@@ -3375,9 +3376,8 @@ class Handler:
                 failure = this.failure
                 _warn_of_failures(unread)
                 unread.clear()
-            # The reply is decided, unless a judge was cancelled first. The judges
-            # still running are stopped, and waited for as the group is left.
-            decided = not isinstance(failure, anyio.get_cancelled_exc_class())
+            # The reply is decided. The judges still running are stopped, and
+            # waited for below.
             group.cancel_scope.cancel()
 
         async def judge(this: _CallJudging) -> None:
@@ -3391,26 +3391,31 @@ class Handler:
                 # order: raised here, it would cancel the group, which would
                 # then end as if the calls had been judged.
                 this.failure = ex
+            finally:
+                this.ended.set()
             read()
 
         records = held.recorder.records
         recorded = len(records)
         try:
             with _judging_timed(held):
-                try:
-                    async with anyio.create_task_group() as group:
-                        # nothing is judged yet, so this lets the first call ask
-                        read()
+                async with anyio.create_task_group() as group:
+                    # nothing is judged yet, so this lets the first call ask
+                    read()
+                    for this in judgings:
+                        group.start_soon(judge, this)
+                    # A judging clock that runs out stops the judges, and not
+                    # this wait for them. So what was decided holds, even by a
+                    # judge that can't be cancelled and decided after it. Only a
+                    # cancellation of the task itself, which is no scope's, ends
+                    # the wait.
+                    with anyio.CancelScope(shield=True):
                         for this in judgings:
-                            group.start_soon(judge, this)
-                except anyio.get_cancelled_exc_class():
-                    # Every judge has stopped by now. A scope around the judging
-                    # was cancelled, as when the judging clock ran out. What was
-                    # decided holds all the same, even by a judge that can't be
-                    # cancelled and decided after it. A cancellation of the task
-                    # itself is no scope's, and is never kept from it.
-                    if not decided or anyio.current_effective_deadline() > -math.inf:
-                        raise
+                            await this.ended.wait()
+                        # One more turn, in which their tasks end. Leaving the
+                        # group would otherwise wait for one of them, and that
+                        # wait is in the clock's reach.
+                        await anyio.lowlevel.checkpoint()
         finally:
             # they were kept as they were made, in whatever order the calls were
             # judged, so that an eval that asks meanwhile is told of them
@@ -3419,6 +3424,9 @@ class Handler:
                 records[recorded:], key=lambda r: place.get(id(r), len(judgings))
             )
         if failure is not None:
+            if isinstance(failure, anyio.get_cancelled_exc_class()):
+                # the clock's own, where that is what stopped the judge
+                await anyio.lowlevel.checkpoint_if_cancelled()
             raise failure
         return refusal if refusal is not None else carry_out(decisions)
 
