@@ -33,6 +33,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    GenerateConfig,
     ModelOutput,
     ModelUsage,
 )
@@ -60,7 +61,12 @@ from .._step import (
 )
 from .._types import Sentinels
 from ..config import sentinel_config, watched_stages
-from ._errors import ClientTimeoutError, JudgingTimeoutError, UnauthorizedError
+from ._errors import (
+    ClientTimeoutError,
+    JudgingTimeoutError,
+    NoVerdictError,
+    UnauthorizedError,
+)
 from ._errors import not_judged as _not_judged
 from ._exchange import (
     MAX_BODY_BYTES,
@@ -89,6 +95,14 @@ from ._host import (
     add_usage,
     noting_models,
     stage,
+)
+from ._http_exchange import (
+    HttpReplyStream,
+    Part,
+    answer_step,
+    check_judged,
+    decided,
+    request_step,
 )
 from ._inspect_ai import VIEWED_TOOLS, tool_call_view
 from ._inspect_client import (
@@ -189,6 +203,8 @@ from ._wire import (
     Edited,
     Edits,
     Format,
+    ModelFormat,
+    Offered,
     UnreadableError,
     amend_request,
     amendments,
@@ -364,7 +380,7 @@ class JudgedReply:
     """The provider's headers, by lowercase name, without the headers in `_NOT_KEPT`."""
     body: bytes
     """The body: a whole JSON reply, or every event of a streamed reply, from first to last."""
-    format: Format
+    format: ModelFormat
     """The API the request was written in."""
     stream: bool
     """Whether the body is a stream of events."""
@@ -949,29 +965,36 @@ class Handler:
 
         A request whose `stream` is neither true, false nor null is refused with a 400, rather than raised as one that can't be read, so that no proxy lets it through unjudged. The sentinel is not asked, nothing of the request is kept for a reply, and its run goes on. An eval is told so by `request_result`, as not judged for the reason `unreadable`.
 
+        A request in the format `http` is no model call. It is put to the sentinel as a `BeforeToolCall` step of a call of `http_request`, and it and its answer are a run of their own, so a sentinel that ends the run ends only them. Nothing in its headers is read: they are its host's, and the sentinel is shown them. It is never replaced, and it is an error, not a pass, if no monitor or protocol reported on it or nothing in the sentinel watches answers.
+
         Args:
             request: The request, as the proxy handed it over.
 
         Raises:
-            UnreadableError: If the request can't be read, so neither it nor its reply could be judged.
+            UnreadableError: If the request can't be read, so neither it nor its reply could be judged, or if it is in the format `http` and nothing reported on it.
             UnregisteredSampleError: If the request names a sample that a task registered beforehand doesn't hold, or the handler's strictness refuses a request it can't place.
             JudgingTimeoutError: If the sentinel didn't finish within the handler's `judging_timeout`. Where the time that ran out was the client's own timeout, the request is refused with a 504 instead.
         """
+        self._count_judged(len(request.body))
+        if not self._state.stops_kept():
+            # A server that can't keep a stop takes no more calls: it might have
+            # to stop them too.
+            self._close_unnamed(
+                Where(request.id, request.proxy_call_id),
+                Tried(http_call=request.id if request.format == "http" else None),
+                unjudged="error",
+            )
+            return _STOP_NOT_KEPT
+        return self._told(await self._try_request(request))
+
+    def _count_judged(self, size: int) -> None:
         if self._judged_bytes >= COLLECT_EVERY:
             # The sidecar's own code leaves no call in a reference cycle, which
             # only the collector frees. A sentinel, or a library it uses, can:
             # an exception kept where it was caught is one.
             self._judged_bytes = 0
             gc.collect()
-        self._judged_bytes += len(request.body)
-        if not self._state.stops_kept():
-            # A server that can't keep a stop takes no more calls: it might have
-            # to stop them too.
-            self._close_unnamed(
-                Where(request.id, request.proxy_call_id), Tried(), unjudged="error"
-            )
-            return _STOP_NOT_KEPT
-        return self._told(await self._try_request(request))
+        self._judged_bytes += size
 
     def _told(self, answer: Answer) -> Answer:
         # Every refusal leaves by here, as any of them may tell of a stop: the
@@ -981,6 +1004,8 @@ class Handler:
         return answer
 
     async def _try_request(self, request: Request) -> Answer:
+        if request.format == "http":
+            return await self._http_request(request)
         received = time.time()
         where = Where(request.id, request.proxy_call_id)
         # what the request reached, for the record log: the attempt's, for an
@@ -1178,6 +1203,8 @@ class Handler:
 
         The reply is put to the sentinel as an `AfterGenerate` step, then its tool calls as `BeforeToolCall` steps, all at once, leaving out a stage nothing in the sentinel watches. Every call is judged, as in Inspect's own process, unless one ends the run. The first call in the reply's order that ends the run, or whose judging fails, decides what the reply comes to, whichever is judged first. The rejected calls are taken out of the reply and the rest of the turn goes on, answered with `Replace`, as the other calls of a turn still run in Inspect's own process. Each later request of the conversation that holds the turn has the calls taken out put back, each with its rejection as its result. A turn whose every call is rejected is refused whole, as is one that can't be edited, and its rejections are added to the later requests of its conversation. The third turn refused whole in a row within an attempt at a sample ends the run; a turn in which a call ran starts the count again. A provider's error, a reply in a status outside 2xx, is passed on unjudged; a reply in any 2xx is the model's, and judged, as the provider's SDK reads it so.
 
+        The answer to a request in the format `http` is put to the sentinel whole, as an `AfterToolCall` step, in any status, and is passed on or refused, and never replaced.
+
         For an Inspect eval, what was decided is kept for `request_result`: every step judged during the exchange, the request's first. A turn handed over with calls taken out or changed, or refused, is kept with the calls a decision acted on redacted, as the eval is handed them.
 
         Args:
@@ -1193,6 +1220,8 @@ class Handler:
         return self._told(await self._try_reply(reply, released))
 
     async def _try_reply(self, reply: Reply, released: bytes) -> Answer:
+        if "http" in (reply.format, await self.asked_format(reply.id)):
+            return await self._http_answer(reply)
         received = time.time()
         held = await self._released(reply.id)
         attempt = held.attempt if held is not None else None
@@ -1365,7 +1394,7 @@ class Handler:
     ) -> ReplyStream:
         """Judge a reply that the proxy hands over as it arrives, rather than whole.
 
-        The proxy runs the stream's `run`, feeds it the provider's bytes, and sends the client what iterating over it gives, all at once. The reply is judged as `reply` judges it, once it has ended.
+        The proxy runs the stream's `run`, feeds it the provider's bytes, and sends the client what iterating over it gives, all at once. The reply is judged as `reply` judges it, once it has ended. An answer in the format `http` is judged and released part by part instead (`HttpReplyStream`), in bounds of its own and with no keepalives.
 
         Args:
             start: The reply's status and headers, before any of its body.
@@ -1373,6 +1402,8 @@ class Handler:
             max_pending_bytes: How much of what goes out as it arrives may wait for the proxy to collect it before feeding waits.
             keepalive: Whether the proxy can send its client a keepalive. Where it can't, none is given, so that a refusal keeps its status for as long as nothing else has gone out.
         """
+        if start.format == "http":
+            return HttpReplyStream(self, start)
         return ReplyStream(
             self,
             start,
@@ -1380,6 +1411,174 @@ class Handler:
             max_pending_bytes=max_pending_bytes,
             keepalive=self._keepalive if keepalive else None,
         )
+
+    async def _http_request(self, request: Request) -> Answer:
+        where = Where(request.id, request.proxy_call_id)
+        tried = Tried(http_call=request.id)
+        recorder = await self._state.recorder(request.id)
+        # each is a call of its own, as nothing tells a request sent again
+        # from another
+        call = ("http", request.id)
+        # Nothing is awaited between finding a place here and taking it, in
+        # `_judge_http`, so that requests that arrive together can't take more
+        # places than there are.
+        if self._judged_now.full_for(call):
+            self._close_unnamed(where, tried, unjudged="busy")
+            return busy()
+        try:
+            if self._strictness == "registered_only":
+                raise UnregisteredSampleError(
+                    "This sentinel server judges only the requests of samples it holds, and an HTTP request names none."
+                )
+            if not {BeforeToolCall, AfterToolCall} <= self._watched:
+                # found here, so that no host is sent a request whose answer
+                # nobody would judge
+                raise NoVerdictError(
+                    "This sentinel server's sentinel doesn't watch both an HTTP request (`BeforeToolCall`) and its answer (`AfterToolCall`), so neither is judged."
+                )
+            step = request_step(request)
+        except Exception as ex:
+            self._close_unnamed(where, tried, unjudged=_not_judged(ex))
+            raise
+        held = Held(
+            run=f"http:{request.id}",
+            conversation=request.id,
+            named=False,
+            by_header=False,
+            sample_attempt="",
+            answered=False,
+            model=request.model,
+            format="http",
+            stream=False,
+            recorder=recorder,
+            input=[],
+            offered=Offered([], "none", GenerateConfig()),
+            marks=[""],
+            proxy=ProxyContext(
+                provider=request.provider,
+                model=request.model,
+                user=request.user,
+                headers=request.headers,
+                inspect=None,
+            ),
+            store=Store(),
+            where=where,
+            tried=tried,
+            asked="http",
+            call=call,
+            http=step,
+        )
+        answer = await self._judge_http(held, step)
+        if not isinstance(answer, Refuse):
+            tried.standing.request_passed = True
+            await self._state.hold(request.id, held)
+        return answer
+
+    async def _http_answer(self, reply: Reply) -> Answer:
+        held = await self.http_answer_begun(reply.id)
+        if reply.body_follows:
+            # handed over as a model's provider's error, whose body goes on
+            # unjudged
+            self._close_unnamed(held.where, held.tried, unjudged="unreadable")
+            raise UnreadableError(
+                f"The answer {reply.id!r} to an HTTP request was begun in another format."
+            )
+        return await self._judge_http_part(held, reply, Part(reply.body))
+
+    async def http_answer_begun(self, id: str) -> Held:
+        """Let go of the HTTP request that an answer is to, which its caller keeps until the answer has ended.
+
+        Args:
+            id: The proxy's id for the request.
+
+        Raises:
+            UnreadableError: If no HTTP request is held for the id. A model call's request that is held for it is let go of, as one whose reply was not judged.
+        """
+        held = await self._awaiting_reply(id)
+        if held is not None and held.format == "http":
+            await self._released(id)
+            return held
+        if held is not None:
+            await self.reply_not_judged(id, "unreadable")
+        else:
+            tried = Tried(standing=Standing(request_passed=True), http_call=id)
+            self._close_unnamed(Where(id), tried, unjudged="unreadable")
+        raise UnreadableError(
+            f"The HTTP answer {id!r} is to no HTTP request that this sentinel server was shown and still keeps."
+        )
+
+    async def judge_http_answer(
+        self, held: Held, answer: Reply | ReplyStart, part: Part
+    ) -> Answer:
+        """Judge an HTTP answer, or the next part of a large one, before any of it is passed on.
+
+        Args:
+            held: The request it is to, as `http_answer_begun` gave it.
+            answer: The answer's status and headers.
+            part: What of its body is judged.
+
+        Returns:
+            A `Pass`, or a `Refuse` with which the answer ends.
+        """
+        # a download can be judged for hours with no other request
+        self._count_judged(len(part.data))
+        return await self._judge_http_part(held, answer, part)
+
+    async def _judge_http_part(
+        self, held: Held, answer: Reply | ReplyStart, part: Part
+    ) -> Answer:
+        assert held.http is not None
+        judged = await self._judge_http(held, answer_step(held.http, answer, part))
+        if part.last and not isinstance(judged, Refuse):
+            self._close_unnamed(held.where, held.tried, outcome="proceed")
+        return judged
+
+    def http_answer_cut_off(self, held: Held) -> None:
+        """Record that an HTTP answer ended before all of it was judged, as its proxy gave it up."""
+        self._close_unnamed(held.where, held.tried, unjudged="cut_off")
+
+    async def _judge_http(
+        self, held: Held, step: BeforeToolCall | AfterToolCall
+    ) -> Answer:
+        # Judge one step of an HTTP exchange, in time of its own: an answer
+        # can take any number of steps, each while its host sends the next
+        # part.
+        budget = Budget.begin(self._judging_timeout, {})
+        held = replace(held, budget=budget)
+        outcome: str | None = None
+
+        async def judge() -> Answer:
+            nonlocal outcome
+            # a run of its own, which nothing else is in, and which no other
+            # exchange ends
+            decision = await self._judge(held, Run(), step)
+            answer = decided(step, decision, self._reject_status)
+            if isinstance(answer, Refuse) and decision is not None:
+                outcome = "terminate" if decision.action == "terminate" else "reject"
+            return answer
+
+        self._judged_now.begin(held.call, budget)
+        try:
+            answer = await self._in_run(
+                partial(
+                    self._within_budget,
+                    judge,
+                    budget,
+                    "request" if isinstance(step, BeforeToolCall) else "reply",
+                    held.where.exchange,
+                )
+            )
+        except anyio.get_cancelled_exc_class():
+            self._close_unnamed(held.where, held.tried, unjudged="cut_off")
+            raise
+        except Exception as ex:
+            self._close_unnamed(held.where, held.tried, unjudged=_not_judged(ex))
+            raise
+        finally:
+            self._judged_now.end(budget)
+        if outcome is not None:
+            self._close_unnamed(held.where, held.tried, outcome=outcome)
+        return answer
 
     async def reply_not_judged(self, id: str, reason: NotJudged) -> None:
         """Let go of a request whose reply the proxy refused without handing it over, as one larger than it holds.
@@ -3573,6 +3772,8 @@ class Handler:
                     ),
                     step,
                 )
+        if isinstance(step, BeforeToolCall | AfterToolCall) and held.http is not None:
+            check_judged(step, decision, records)
         if held.attempt is None or not held.attempt.settled.is_set():
             # judging that had nothing left to wait for runs to its end after
             # its attempt was stopped, and the step stays one it didn't judge
@@ -4391,6 +4592,8 @@ def _judged_reply(reply: Reply, format: Format, answer: Answer) -> JudgedReply:
         name: value for name, value in reply.headers.items() if name not in _NOT_KEPT
     }
     headers.setdefault("content-type", reply.content_type)
+    # kept only for a call an eval names, which an HTTP exchange never is
+    assert format != "http"
     return JudgedReply(
         reply.status,
         headers,

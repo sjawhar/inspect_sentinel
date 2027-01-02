@@ -23,7 +23,7 @@ from .._reply_stream import (
     ReplyStream,
 )
 from .._tls import ServerTls
-from .._wire import GOOGLE_FORMATS, Format
+from .._wire import GOOGLE_FORMATS, Format, ModelFormat
 from ._metadata import (
     EXCHANGE_METADATA,
     FORMAT_METADATA,
@@ -38,7 +38,9 @@ from ._proto.envoy.type.v3 import http_status_pb2 as http_status
 
 logger = logging.getLogger(__name__)
 
-_FORMATS: frozenset[str] = frozenset(get_args(Format))
+# an Envoy route carries a model's API: the shim hands over a body as its
+# provider has it, which is not how `http` writes a request
+_FORMATS: frozenset[str] = frozenset(get_args(ModelFormat))
 
 # a provider's error type for a status, as each writes it; any other client
 # error is an invalid request, and any other server error the provider's own

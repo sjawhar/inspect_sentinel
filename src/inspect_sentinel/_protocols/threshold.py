@@ -15,6 +15,9 @@ from .._step import AfterGenerate, AfterToolCall, BeforeGenerate, BeforeToolCall
 from .._types import Group, Monitor, MonitorGroup, Monitors, Protocol, ProtocolGroup
 from .._validate import named_children
 
+NO_MONITOR_REPORTED = "no monitor reported"
+"""The explanation `threshold()` proceeds with at a step that no monitor reported on, which tells it from a step whose scores were all below its thresholds."""
+
 
 @protocol
 def threshold(
@@ -86,7 +89,7 @@ def threshold(
         # human() after it in a sequential() from being asked about the steps
         # its monitors skip
         if not observations:
-            return Decision.proceed("no monitor reported")
+            return Decision.proceed(NO_MONITOR_REPORTED)
         for level in levels:
             crossing = _crossing(observations, level.thresholds)
             if crossing is not None:

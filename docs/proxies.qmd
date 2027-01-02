@@ -1,6 +1,6 @@
 ---
 title: "Proxies"
-llms-description: "Envoy: run the sentinel server with --envoy-port, write Envoy's configuration with python -m inspect_sentinel.sidecar.envoy (for Envoy 1.39.6; options --port 8080, --sidecar-port 8900, --shim-port 8902, --message-timeout up to and by default 3600 seconds, past which Envoy answers 504, so a person's review of a request is cut off at an hour; --envoy-header for headers the sentinel sees). LiteLLM: pip install inspect_sentinel_litellm, a guardrail entry with mode [pre_call, post_call], default_on, api_base, unreachable_fallback (fail_closed or fail_open), timeout, sidecar_headers; LiteLLM drops Retry-After on /v1/messages. A table of what Envoy, LiteLLM and an Inspect eval see when the server refuses, doesn't judge in time, or can't be reached, before and after a reply stream starts. --stream-release whole or early, and --keepalive."
+llms-description: "Envoy: run the sentinel server with --envoy-port, write Envoy's configuration with python -m inspect_sentinel.sidecar.envoy (for Envoy 1.39.6; options --port 8080, --sidecar-port 8900, --shim-port 8902, --message-timeout up to and by default 3600 seconds, past which Envoy answers 504, so a person's review of a request is cut off at an hour; --envoy-header for headers the sentinel sees). LiteLLM: pip install inspect_sentinel_litellm, a guardrail entry with mode [pre_call, post_call], default_on, api_base, unreachable_fallback (fail_closed or fail_open), timeout, sidecar_headers; LiteLLM drops Retry-After on /v1/messages. A table of what Envoy, LiteLLM and an Inspect eval see when the server refuses, doesn't judge in time, or can't be reached, before and after a reply stream starts. --stream-release whole or early, and --keepalive. An egress proxy can have any other HTTP request and its answer judged, in the format http of POST /proxy/v1: a monitor sees them as a call of http_request (BeforeToolCall, arguments method, host, port, path, query, headers, content_type, body) and its result (AfterToolCall), and must report a score, as an exchange nobody reported on is not judged."
 ---
 
 ## Overview {#overview}
@@ -15,6 +15,8 @@ A sentinel server only sees an agent's model calls if a proxy (Envoy or LiteLLM)
 | When the server gives no usable answer | The call is refused | The call is refused, or let through if `unreachable_fallback` is `fail_open` |
 
 With either proxy, requests on the path `/sentinel/` also go to the server. That is how a connected [Inspect eval](server.qmd#inspect-eval) reaches the server.
+
+A proxy that an agent's other traffic goes through, such as the egress proxy of a sandbox, can also have the server judge HTTP requests that are not model calls ([Other HTTP Requests](#http)). Neither Envoy nor LiteLLM does this.
 
 ## Envoy {#envoy}
 
@@ -211,6 +213,145 @@ With `--stream-release early`, the server passes the text and reasoning that com
 ::: {.callout-note appearance="simple"}
 Under `--stream-release whole`, the client receives nothing of a reply, not even its status, until the sentinel has judged it. Some clients stop waiting sooner when nothing arrives. If Claude Code times out while the server is still holding a reply, raise `API_TIMEOUT_MS`, how long it waits for a reply's headers (10 minutes by default), and `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, how long it waits for the first byte of a streamed reply ([Claude Code's environment variables](https://code.claude.com/docs/en/env-vars)). A load balancer between the client and the proxy may also close a connection that is silent for too long.
 :::
+
+## Other HTTP Requests {#http}
+
+An egress proxy can ask the server about any HTTP request that an agent makes, such as a download or an upload, and about its answer. The proxy names the format `http` in its calls to the server's endpoint for proxies, `POST /proxy/v1`.
+
+### What a Monitor Sees {#http-steps}
+
+A request is a tool call to the function `http_request`, and its answer is that call's result. The monitors, protocols and helpers that read tool calls therefore read HTTP requests too.
+
+| Step | What it holds |
+|---------------|---------------------------------------------------------|
+| `BeforeToolCall`, for the request | `step.call.arguments` has `method`, `host`, `port`, `path`, `query` (from its `?` on), `headers` (a mapping, with lowercase names), `content_type` and `body` |
+| `AfterToolCall`, for the answer | `result_text(step)` is the line `HTTP <status>`, the headers, an empty line and the body. `step.result.metadata` has `status`, `content_type`, `headers`, `offset`, `released` and `last` |
+
+No model call is known to have made the request, so `step.input`, `step.tools` and `step.assistant_message` are `None`.
+
+-   **A body is decoded as UTF-8.** Bytes that are not UTF-8 become `\ufffd`, so that a monitor still finds text beside them. The exact bytes are then in the argument `body_base64`, or in a document in the answer's content. A judge model can't be shown that document: use `on_unrenderable="flag"` or `"raise"` to refuse it.
+-   **A body is as it was sent.** A compressed body isn't decompressed, and percent-encoded text in a path or a form isn't decoded.
+-   **No other charset is decoded**, whatever `content_type` says. In UTF-16, each ASCII letter is the letter and a NUL byte. Without a byte order mark, ASCII text in UTF-16 is also valid UTF-8, so there is no `body_base64` and no document. `body` then has a NUL beside each letter, and a rule that looks for a text doesn't find it. If that matters, have the monitor flag a body that contains `\x00`.
+-   **An answer larger than 2 MiB is judged in parts**, each in a step of its own, and each part goes to the agent once it is judged. `offset` is where the part starts in the body. Each later part starts with the last 64 KiB of the one before, whose size is in `released`, so a text of up to 64 KiB is seen whole in one step. `last` is true for the last part. What was released before a part was stopped has reached the agent.
+-   **Each exchange is a session of its own.** A monitor's state is kept from the request to its answer, and not for the next request.
+
+::: {.callout-note appearance="simple"}
+A part of 2 MiB is about 500,000 tokens of plain text, more than many judge models can read. `score()` never cuts the step that it scores, and raises an error if it doesn't fit, so a large download of text ends as not judged. For such answers, use a rule, or a monitor that cuts `result_text(step)` itself and sends the pieces to the judge model with `context.host.generate()` ([Fitting the Context Window](llm-monitors.qmd#fitting-the-context-window)).
+:::
+
+### An Example {#http-example}
+
+This monitor flags a request or an answer that holds a text. Put it in a package that the server can import ([The Configuration File](server.qmd#configuration-file)):
+
+```{.python filename="web_rules.py"}
+from inspect_sentinel import (
+    AfterToolCall,
+    BeforeToolCall,
+    Context,
+    MonitorGroup,
+    Observation,
+    monitor,
+    result_text,
+)
+
+
+@monitor
+def forbidden_text(text: str) -> MonitorGroup:
+    def check(shown: str) -> Observation:
+        if text in shown:
+            return Observation.flag("holds the forbidden text")
+        return Observation.score(0.0) # <2>
+
+    async def request(context: Context, step: BeforeToolCall) -> Observation | None:
+        if step.call.function != "http_request":
+            return None # <1>
+        return check(step.call.arguments["body"])
+
+    async def answer(context: Context, step: AfterToolCall) -> Observation | None:
+        if step.call.function != "http_request":
+            return None
+        return check(result_text(step))
+
+    return MonitorGroup(request, answer)
+```
+
+1.  The monitor abstains from the agent's other tool calls.
+2.  A request goes on only if a monitor reports on it, so the monitor returns a score where it finds nothing.
+
+```{.yaml filename="sentinel.yaml"}
+sentinel:
+  name: threshold
+  params:
+    terminate_at: 1.0
+  monitors:
+    - name: web_rules/forbidden_text
+      params:
+        text: launch code
+```
+
+Start the server and send it a request, as a proxy would. `data` is the body as base64, here `the launch code is 0000`:
+
+``` bash
+python -m inspect_sentinel.sidecar --sentinel sentinel.yaml
+
+curl http://127.0.0.1:8900/proxy/v1 --json '{
+  "jsonrpc": "2.0", "id": 1, "method": "judge_request", "params": {
+    "id": "request-1", "provider": "http", "format": "http",
+    "model": "api.example.com", "user": "sandbox",
+    "headers": {"content-type": "text/plain"},
+    "body": {
+      "method": "POST", "host": "api.example.com", "port": 443,
+      "path": "/v1/files", "query": "", "content_type": "text/plain",
+      "data": "dGhlIGxhdW5jaCBjb2RlIGlzIDAwMDA="
+    }
+  }
+}'
+```
+
+``` text
+{"jsonrpc":"2.0","id":1,"result":{"action":"refuse","status":400,"message":"A sentinel stopped this HTTP request."}}
+```
+
+### What the Proxy Sends {#http-proxy}
+
+If you write such a proxy, it makes these calls for each exchange. Every call names the exchange by an `id` that the proxy chooses. [`proxy_endpoint.schema.json`](https://github.com/meridianlabs-ai/inspect_sentinel/blob/main/src/inspect_sentinel/sidecar/proxy_endpoint.schema.json) describes each call and its result.
+
+1.  `judge_request`, with the request in `body` as in the example, and all the headers that the host gets in `headers`. Names are in lowercase, and the values of a repeated name are joined by `, `. A byte above 127 in a text is the character with its number (ISO 8859-1). Send the request on only if the result's `action` is `pass`. The other result is `refuse`. With a `retry_after`, it means that the server is too busy to judge the request. With status 503, the server judges nothing until it can write down that a session was stopped ([Keeping Stops](server.qmd#stops)).
+2.  `begin_reply`, with the answer's `status`, `content_type` and `headers`, then `reply_chunk` with each piece of the body as base64, then `end_reply`. If the proxy gives the answer up, it calls `abort_reply`.
+3.  `next_release`, again and again until the answer has ended, also while pieces are still being sent. Its outputs are `release`, with bytes to send on, then `finished`, or an `error_event`, which ends the answer. An `error_event` with `not_judged` says that the rest of the answer wasn't judged, rather than that a sentinel stopped it.
+
+Send nothing of an answer on, not even its status, before the first `release`. An empty body has an empty one.
+
+The server releases nothing of an answer until it has the whole answer or more than 2 MiB of it. A proxy that limits how much it hands over before something is released must therefore allow more than that. With a limit of 4 MiB it never waits for more than the sentinel's own time. An endless answer that stays below 2 MiB, such as a slow stream of events, is released only when it ends.
+
+Some of what HTTP can carry is in none of these calls, so no sentinel sees it. The proxy must not pass it on:
+
+-   the text after the status in an answer's first line, such as `Not Found`. Write the standard text for the status, or none;
+-   an interim answer before the real one, such as a `103`;
+-   the trailers after a body, of a request or of an answer;
+-   everything after a `101` answer or an accepted `CONNECT`, when the connection no longer carries HTTP exchanges that the proxy can read.
+
+If a call is answered with a JSON-RPC `error`, the exchange wasn't judged.
+
+### What a Decision Does {#http-decisions}
+
+| Decision | For a request | For an answer |
+|---------------|--------------------------|--------------------------|
+| `proceed` | It goes to its host | It, or the part that was judged, goes to the agent |
+| `terminate` | It is refused | It ends there. The agent's later requests are still judged |
+| `reject` | It is refused, with the decision's `message` | Not allowed after a tool call, so the answer is not judged |
+| `modify` | It is refused, because the server never changes an HTTP request | Not allowed after a tool call, so the answer is not judged |
+
+`threshold()` takes `reject_at` only for a monitor that watches requests alone. For one that watches answers too, as in the example, set `terminate_at`.
+
+The server never answers that an exchange can go on if nobody judged it. It tells the proxy that the exchange was not judged, and the proxy decides what to do, if:
+
+-   no monitor reported on the request or the answer, and no protocol decided about it. A sentinel written for other tool calls, whose monitors all abstain here, is such a case, and so is one that only watches model calls. A protocol that returns `proceed` for every tool call it doesn't know does decide;
+-   a monitor raised an error, also where a protocol goes on without it, as `observe_only()` does;
+-   no monitor or protocol watches both `BeforeToolCall` and `AfterToolCall`. The server says so at the request, before it goes to a host whose answer nobody would judge;
+-   the server was started with `--strictness registered_only`, because no HTTP request belongs to a registered sample.
+
+An answer is judged whatever its HTTP status. `--stream-release` and `--keepalive` don't change how an HTTP answer is released.
 
 ## The Record Log and the Proxy's Logs {#record-log}
 

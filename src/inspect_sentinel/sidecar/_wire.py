@@ -50,7 +50,7 @@ from ._json import (
 )
 from ._unread import UNPARSED, Known, as_sent, with_unread_input
 
-Format: TypeAlias = Literal[
+ModelFormat: TypeAlias = Literal[
     "anthropic-messages",
     "openai-chat",
     "openai-responses",
@@ -61,7 +61,10 @@ Format: TypeAlias = Literal[
     "openai-responses-input-tokens",
     "google-count-tokens",
 ]
-"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn. `google-generate-content` and `google-stream-generate-content` are Gemini's `generateContent` and `streamGenerateContent` methods, on the Gemini API or on Vertex AI: one request body, which the method alone says is answered whole or as a stream of server-sent events (`alt=sse`). `anthropic-count-tokens`, `openai-responses-input-tokens` and `google-count-tokens` count the tokens of a request without calling a model: Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and Gemini's `countTokens` take a request written as for Messages, Responses and `generateContent`, and answer with a count."""
+"""Which API a model call is written in."""
+
+Format: TypeAlias = Literal[ModelFormat, "http"]
+"""Which API a request or a reply is written in. A provider can have more than one, and a proxy can serve one provider's model through another provider's API. `openai-responses-compact` is OpenAI's native compaction, `/v1/responses/compact`: a Responses request, answered with a compaction rather than a turn. `google-generate-content` and `google-stream-generate-content` are Gemini's `generateContent` and `streamGenerateContent` methods, on the Gemini API or on Vertex AI: one request body, which the method alone says is answered whole or as a stream of server-sent events (`alt=sse`). `anthropic-count-tokens`, `openai-responses-input-tokens` and `google-count-tokens` count the tokens of a request without calling a model: Anthropic's `/v1/messages/count_tokens`, OpenAI's `/v1/responses/input_tokens` and Gemini's `countTokens` take a request written as for Messages, Responses and `generateContent`, and answer with a count. `http` is no model's API: any HTTP request and its answer, which a proxy has judged as the exchange it is (`_http_exchange.py`), and which nothing in this module reads."""
 
 GOOGLE_FORMATS: frozenset[Format] = frozenset(
     {"google-generate-content", "google-stream-generate-content"}
@@ -72,6 +75,8 @@ COUNT_FORMATS: frozenset[Format] = frozenset(
     {"anthropic-count-tokens", "openai-responses-input-tokens", "google-count-tokens"}
 )
 """The formats of the methods that count a request's tokens, whose reply is a count and never a turn."""
+
+_NO_MODEL = "An HTTP exchange is no model's, so it holds no conversation and no turn."
 
 # the line endings an event stream may use. str.splitlines breaks at more,
 # some of which JSON allows unescaped inside a string
@@ -243,6 +248,8 @@ async def _read_reply(
         raise UnreadableError(
             "The reply is a token count, which is read as a count and never as a turn."
         )
+    if format == "http":
+        raise UnreadableError(_NO_MODEL)
     if format == "anthropic-messages" or (format is None and provider == "anthropic"):
         from . import _anthropic
 
@@ -1603,6 +1610,8 @@ def _api_of(format: Format) -> _Api:
                 _said.google,
                 identified=_google.identified,
             )
+        case "http":
+            raise UnreadableError(_NO_MODEL)
 
 
 def _as_sent(entry: object) -> object:

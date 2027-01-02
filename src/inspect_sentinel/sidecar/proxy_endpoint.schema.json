@@ -26,7 +26,8 @@
                 "google-stream-generate-content",
                 "anthropic-count-tokens",
                 "openai-responses-input-tokens",
-                "google-count-tokens"
+                "google-count-tokens",
+                "http"
               ],
               "type": "string"
             },
@@ -35,7 +36,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens. `http` is no model's: any HTTP request, which `body` describes as an `HttpRequestBody`, and its answer, which is judged in any status and never changed. `provider` is then `http` too, `model` the host, and `headers` every header that the host gets, or that its answer has, the values of a name sent more than once joined by `, `.",
           "title": "Format"
         },
         "model": {
@@ -92,7 +93,7 @@
       "type": "object"
     },
     "ErrorEventOutput": {
-      "description": "Send the caller this error event, written in the provider's format, and end the reply. It refuses the turn once something has been sent.",
+      "description": "Send the caller this error event, written in the provider's format, and end the reply. It refuses the turn once something has been sent. An answer in the format `http` that the sentinel stops ends with one also where nothing was sent, and its data is a JSON object whose `error.message` says why.",
       "properties": {
         "kind": {
           "const": "error_event",
@@ -152,6 +153,67 @@
       "title": "FinishedOutput",
       "type": "object"
     },
+    "HttpRequestBody": {
+      "additionalProperties": false,
+      "description": "The `body` of a `judge_request` whose `format` is `http`: the request as its host would get it. A byte above 127 of a text is the character with its number, as in ISO 8859-1.",
+      "properties": {
+        "method": {
+          "description": "The request's method, such as `POST`.",
+          "minLength": 1,
+          "pattern": "^[\\x00-\\xff]*$",
+          "title": "Method",
+          "type": "string"
+        },
+        "host": {
+          "description": "The host that gets the request, without the port.",
+          "minLength": 1,
+          "pattern": "^[\\x00-\\xff]*$",
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "description": "The host's port.",
+          "maximum": 65535,
+          "minimum": 0,
+          "title": "Port",
+          "type": "integer"
+        },
+        "path": {
+          "description": "The request's path, without the query.",
+          "pattern": "^[\\x00-\\xff]*$",
+          "title": "Path",
+          "type": "string"
+        },
+        "query": {
+          "description": "The request's query, from its `?` on. Empty where it has none.",
+          "pattern": "^[\\x00-\\xff]*$",
+          "title": "Query",
+          "type": "string"
+        },
+        "content_type": {
+          "description": "The request's content type. Empty where it names none.",
+          "pattern": "^[\\x00-\\xff]*$",
+          "title": "Content Type",
+          "type": "string"
+        },
+        "data": {
+          "description": "The request's body, as base64.",
+          "title": "Data",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "host",
+        "port",
+        "path",
+        "query",
+        "content_type",
+        "data"
+      ],
+      "title": "HttpRequestBody",
+      "type": "object"
+    },
     "JudgeReplyParams": {
       "description": "Parameters of `judge_reply`: a provider's reply, held whole before the caller is sent any of it.",
       "properties": {
@@ -177,7 +239,8 @@
                 "google-stream-generate-content",
                 "anthropic-count-tokens",
                 "openai-responses-input-tokens",
-                "google-count-tokens"
+                "google-count-tokens",
+                "http"
               ],
               "type": "string"
             },
@@ -186,7 +249,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens. `http` is no model's: any HTTP request, which `body` describes as an `HttpRequestBody`, and its answer, which is judged in any status and never changed. `provider` is then `http` too, `model` the host, and `headers` every header that the host gets, or that its answer has, the values of a name sent more than once joined by `, `.",
           "title": "Format"
         },
         "model": {
@@ -243,7 +306,17 @@
       "type": "object"
     },
     "JudgeRequestParams": {
-      "description": "Parameters of `judge_request`: a model request, before it goes to the provider.",
+      "description": "Parameters of `judge_request`: a model request, before it goes to the provider, or an HTTP request before it goes to its host.",
+      "if": {
+        "properties": {
+          "format": {
+            "const": "http"
+          }
+        },
+        "required": [
+          "format"
+        ]
+      },
       "properties": {
         "id": {
           "description": "Chosen by the proxy, and given again with the reply to this request.",
@@ -267,7 +340,8 @@
                 "google-stream-generate-content",
                 "anthropic-count-tokens",
                 "openai-responses-input-tokens",
-                "google-count-tokens"
+                "google-count-tokens",
+                "http"
               ],
               "type": "string"
             },
@@ -276,7 +350,7 @@
             }
           ],
           "default": null,
-          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens.",
+          "description": "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens. `http` is no model's: any HTTP request, which `body` describes as an `HttpRequestBody`, and its answer, which is judged in any status and never changed. `provider` is then `http` too, `model` the host, and `headers` every header that the host gets, or that its answer has, the values of a name sent more than once joined by `, `.",
           "title": "Format"
         },
         "model": {
@@ -315,7 +389,7 @@
         },
         "body": {
           "additionalProperties": true,
-          "description": "The request's JSON body.",
+          "description": "The request's JSON body, or, where `format` is `http`, the HTTP request as an `HttpRequestBody`.",
           "title": "Body",
           "type": "object"
         },
@@ -339,6 +413,13 @@
         "model",
         "body"
       ],
+      "then": {
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/HttpRequestBody"
+          }
+        }
+      },
       "title": "JudgeRequestParams",
       "type": "object"
     },
@@ -751,7 +832,7 @@
   "errors": {
     "-32003": {
       "name": "unreadable",
-      "description": "The request or reply couldn't be read, so it was not judged. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
+      "description": "The request or reply couldn't be read, or nothing in the sentinel reported on an HTTP exchange, so it was not judged. A proxy hook refuses the call, unless its operator has chosen to let calls that weren't judged through."
     },
     "-32004": {
       "name": "sentinel_failed",

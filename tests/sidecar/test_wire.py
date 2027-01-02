@@ -114,6 +114,18 @@ async def test_provider_with_no_reader() -> None:
 
 
 @pytest.mark.anyio
+async def test_an_http_exchange_is_read_as_no_models() -> None:
+    _, chat = openai_recorded("chat")
+
+    with pytest.raises(UnreadableError, match="no model's"):
+        await read_request(
+            "openai", json.dumps(openai_request("chat")).encode(), "http"
+        )
+    with pytest.raises(UnreadableError, match="no model's"):
+        await read_reply("openai", JSON, chat, "http")
+
+
+@pytest.mark.anyio
 async def test_gemini_is_read_only_as_the_format_the_proxy_names() -> None:
     # a Gemini body says nothing of its method, which says whether its reply
     # is a stream

@@ -160,8 +160,21 @@ async def test_empty_chunk_that_is_not_the_end_doesnt_end_the_reply() -> None:
 
 
 @pytest.mark.anyio
-async def test_route_that_doesnt_say_the_api_is_refused() -> None:
-    answers = await _process(_REQUEST, metadata=[("sentinel-provider", "anthropic")])
+@pytest.mark.parametrize(
+    "said",
+    [
+        pytest.param([], id="nothing"),
+        # the shim has a body as its provider writes it, never an HTTP request
+        # as `http` writes one
+        pytest.param([("sentinel-format", "http")], id="a format for other proxies"),
+    ],
+)
+async def test_route_that_doesnt_say_the_api_is_refused(
+    said: list[tuple[str, str]],
+) -> None:
+    answers = await _process(
+        _REQUEST, metadata=[("sentinel-provider", "anthropic"), *said]
+    )
 
     assert len(answers) == 1
     refused = answers[0].immediate_response

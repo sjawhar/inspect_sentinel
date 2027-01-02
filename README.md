@@ -32,7 +32,9 @@ A monitor that asks a model with `context.host.score()` is not shown everything,
 - **The oldest messages** are cut from a prompt that is too long for the monitor model. A line in the prompt says how many, and so does `left_out` in the observation's `metadata`. Use a monitor model whose context window is at least that of the model it watches, or refuse the step when `left_out` is set.
 - **What is never cut can be too long as well.** `score()` then raises an error, and the server refuses the step. A monitor that catches that error must refuse the step itself, or it passes unjudged.
 - **What was added to an old message** isn't shown under `NewSinceLastReport`, which shows only the messages after the last one that the monitor was shown.
-- **A reply whose HTTP status isn't a success** goes to the client without being judged.
+- **A model provider's reply whose HTTP status isn't a success** goes to the client without being judged.
+
+A proxy can also have a sentinel server judge HTTP requests that aren't model calls. A monitor sees each as a call to `http_request`, with its answer as the result ([Other HTTP Requests](docs/proxies.qmd#http)).
 
 The package is under active design. The design documents are in [`design/`](design/); start with [`sentinel-overview.md`](design/sentinel-overview.md).
 

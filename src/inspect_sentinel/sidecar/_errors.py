@@ -15,6 +15,10 @@ from ._wire import GOOGLE_FORMATS, Format, StreamEvent, TooLargeError, Unreadabl
 logger = logging.getLogger(__name__)
 
 
+class NoVerdictError(UnreadableError):
+    """Nothing in the sentinel said anything of an HTTP exchange it was given, so letting it go on would pass what nobody judged. Its message says so and quotes nothing of the exchange, so a proxy may be told it."""
+
+
 class UnauthorizedError(Exception):
     """A call to the endpoint for evals that didn't present the eval's token."""
 
@@ -88,14 +92,17 @@ def refusal_for(ex: Exception, what: str, id: str, *, reply: bool) -> Refuse:
     if isinstance(ex, TooLargeError):
         return Refuse(502, str(ex))
     if isinstance(ex, UnreadableError):
-        # why is kept here, since it may quote the request or the reply
         logger.warning("The %s %r was not judged: %s", what, id, ex)
-        return Refuse(
-            502 if reply else 400,
-            f"The {what} couldn't be read, so it was not judged.",
-        )
+        return Refuse(502 if reply else 400, unread(ex, what))
     logger.error("The %s %r was not judged.", what, id, exc_info=ex)
     return Refuse(500, f"The sentinel failed, so the {what} was not judged.")
+
+
+def unread(ex: UnreadableError, what: str) -> str:
+    """What a proxy is told of a request or a reply that couldn't be read. Why is left out, and only logged, where it may quote the request or the reply."""
+    if isinstance(ex, NoVerdictError):
+        return str(ex)
+    return f"The {what} couldn't be read, so it was not judged."
 
 
 def bounded(status: int) -> int:
@@ -105,6 +112,9 @@ def bounded(status: int) -> int:
 
 def error_body(format: Format | None, status: int, message: str) -> dict[str, Any]:
     """An error in the provider's own format, as the body of an HTTP error."""
+    if format == "http":
+        # what its caller reads can be anything, so this is for the proxy alone
+        return {"error": {"message": message}}
     if format == "anthropic-messages":
         kind = _ANTHROPIC_ERRORS.get(
             status, "api_error" if status >= 500 else "invalid_request_error"
@@ -141,6 +151,8 @@ def error_event(
         events: The stream's events so far, as the provider sent them.
     """
     status, message = bounded(refused.status), refused.message
+    if format == "http":
+        return json.dumps(error_body(format, status, message)).encode()
     if format == "anthropic-messages":
         return _written(error_body(format, status, message), event="error")
     if format in GOOGLE_FORMATS:

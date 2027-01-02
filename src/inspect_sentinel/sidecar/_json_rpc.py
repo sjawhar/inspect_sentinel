@@ -74,10 +74,15 @@ def read_call(body: bytes) -> Call:
         ) from None
 
 
-def invalid_params(ex: ValidationError) -> RpcError:
-    """The error for parameters that don't fit a method: where they are wrong and how, never the values sent."""
+def invalid_params(ex: ValidationError, *within: str) -> RpcError:
+    """The error for parameters that don't fit a method: where they are wrong and how, never the values sent.
+
+    Args:
+        ex: What is wrong.
+        *within: Where in the parameters is what was validated, if it isn't all of them.
+    """
     where = "; ".join(
-        f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+        f"{'.'.join(str(part) for part in (*within, *error['loc']))}: {error['msg']}"
         for error in ex.errors(include_input=False)
     )
     return RpcError(INVALID_PARAMS, f"The parameters don't fit: {where}")

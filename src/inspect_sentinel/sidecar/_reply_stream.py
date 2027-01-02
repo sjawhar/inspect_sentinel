@@ -126,7 +126,7 @@ class ReplyStream:
         self._start = start
         self._max_held_bytes = max_held_bytes
         self._max_pending_bytes = max_pending_bytes
-        self._held = bytearray()
+        self._held: bytearray = bytearray()
         self._ended = False
         self._aborted = False
         self._over = False

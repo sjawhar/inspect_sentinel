@@ -95,7 +95,7 @@ The server reads each request and reply in the provider's own format. Whatever I
 
 If a tool call's arguments were cut off, or give a key twice, all of their text is in the argument `unparsed_arguments`.
 
-The server doesn't check a reply whose HTTP status isn't a success. It passes it to the agent as it came. See [LLM Monitors](llm-monitors.qmd) for what a prompt leaves out of a step, such as system messages, images and messages that don't fit the context window. If `score()` raises an error because the step doesn't fit, let the error through or refuse the step. Otherwise the step passes without being judged.
+The server doesn't check a model provider's reply whose HTTP status isn't a success. It passes it to the agent as it came. See [LLM Monitors](llm-monitors.qmd) for what a prompt leaves out of a step, such as system messages, images and messages that don't fit the context window. If `score()` raises an error because the step doesn't fit, let the error through or refuse the step. Otherwise the step passes without being judged.
 
 ### What a Decision Does {#agent-decisions}
 
@@ -118,6 +118,10 @@ Without an eval, there's no approval panel where a person can see the sentinel's
 ::: {.callout-note appearance="simple"}
 If the sentinel rejects every tool call in three replies in a row, the server ends the session. A reply in which at least one tool call goes ahead resets the count.
 :::
+
+### Other HTTP Requests {#other-http}
+
+A proxy can also have the server judge HTTP requests that aren't model calls. A sentinel sees each as a call to the function `http_request`, and the decisions work differently ([Other HTTP Requests](proxies.qmd#http)).
 
 ### Sessions {#sessions}
 

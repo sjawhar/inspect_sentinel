@@ -8,16 +8,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic.json_schema import GenerateJsonSchema, models_json_schema
 from starlette.applications import Starlette
 from starlette.requests import Request as HttpRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from ._errors import unread
 from ._exchange import MAX_BODY_BYTES, Answer, Pass, Refuse, Reply, Request
 from ._handler import Handler, JudgingTimeoutError
 from ._http import health_route, read_within
+from ._http_exchange import HttpRequestBody
 from ._json import share
 from ._json_rpc import (
     INVALID_PARAMS,
@@ -59,11 +61,21 @@ PATH = "/proxy/v1"
 """The one path the endpoint serves. The `v1` is the version of its methods."""
 
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
-_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens."
+_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens. `http` is no model's: any HTTP request, which `body` describes as an `HttpRequestBody`, and its answer, which is judged in any status and never changed. `provider` is then `http` too, `model` the host, and `headers` every header that the host gets, or that its answer has, the values of a name sent more than once joined by `, `."
 
 
 class JudgeRequestParams(BaseModel):
-    """Parameters of `judge_request`: a model request, before it goes to the provider."""
+    """Parameters of `judge_request`: a model request, before it goes to the provider, or an HTTP request before it goes to its host."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "properties": {"format": {"const": "http"}},
+                "required": ["format"],
+            },
+            "then": {"properties": {"body": {"$ref": "#/$defs/HttpRequestBody"}}},
+        }
+    )
 
     id: str = Field(
         description="Chosen by the proxy, and given again with the reply to this request."
@@ -82,7 +94,9 @@ class JudgeRequestParams(BaseModel):
         default_factory=dict[str, str],
         description="The caller's `x-stainless-timeout`, `x-stainless-read-timeout` and `x-stainless-retry-count` headers, where it sent them. A proxy hook passes them on for every request, whatever its operator lists for `headers`. The sentinel server reads from them how long the caller waits, and judges the call for no longer than that. The sentinel is not shown them, unless they are in `headers` too. They are the caller's claims.",
     )
-    body: dict[str, Any] = Field(description="The request's JSON body.")
+    body: dict[str, Any] = Field(
+        description="The request's JSON body, or, where `format` is `http`, the HTTP request as an `HttpRequestBody`."
+    )
     proxy_call_id: str | None = Field(
         default=None,
         description="The proxy's own id for the call, where it isn't `id`, such as LiteLLM's call id. The sentinel server writes it into each of the call's entries in its record log, beside `id`, so that a reader can find the call in the proxy's own log by either. The caller may be able to set it, so the sentinel server tells nothing apart by it. A sentinel server older than this field ignores it, as it does any field it doesn't know.",
@@ -161,7 +175,7 @@ _NOT_JUDGED = "A proxy hook refuses the call, unless its operator has chosen to 
 _ERRORS: dict[int, tuple[str, str]] = {
     UNREADABLE: (
         "unreadable",
-        f"The request or reply couldn't be read, so it was not judged. {_NOT_JUDGED}",
+        f"The request or reply couldn't be read, or nothing in the sentinel reported on an HTTP exchange, so it was not judged. {_NOT_JUDGED}",
     ),
     SENTINEL_FAILED: (
         "sentinel_failed",
@@ -288,6 +302,11 @@ async def _judge(
         given = _METHODS[method][0].model_validate(params)
     except ValidationError as ex:
         raise invalid_params(ex) from None
+    if isinstance(given, JudgeRequestParams) and given.format == "http":
+        try:
+            HttpRequestBody.model_validate(given.body)
+        except ValidationError as ex:
+            raise invalid_params(ex, "body") from None
     if isinstance(given, BeginReplyParams):
         return await streams.begin(given)
     if isinstance(given, ReplyChunkParams):
@@ -350,11 +369,8 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
     if isinstance(ex, TooLargeError):
         return RpcError(UNREADABLE, str(ex))
     if isinstance(ex, UnreadableError):
-        # why is kept here, since it may quote the request or the reply
         logger.warning("The %s %r was not judged: %s", what, id, ex)
-        return RpcError(
-            UNREADABLE, f"The {what} couldn't be read, so it was not judged."
-        )
+        return RpcError(UNREADABLE, unread(ex, what))
     logger.error("The %s %r was not judged.", what, id, exc_info=ex)
     return RpcError(
         SENTINEL_FAILED, f"The sentinel failed, so the {what} was not judged."
@@ -363,8 +379,9 @@ def _not_judged(ex: Exception, what: str, id: str) -> RpcError:
 
 def _request(given: JudgeRequestParams) -> Request:
     body = json.dumps(given.body).encode()
-    # read already, as part of the call, so it isn't read again to be judged
-    share(body, given.body)
+    if given.format != "http":
+        # read already, as part of the call, so it isn't read again to be judged
+        share(body, given.body)
     return Request(
         id=given.id,
         provider=given.provider,
@@ -437,7 +454,8 @@ def schema() -> dict[str, Any]:
         for model in (params, *results)
     }
     _, definitions = models_json_schema(
-        [(model, "validation") for model in models],
+        # `HttpRequestBody` is no method's, but of `judge_request`'s `body`
+        [(model, "validation") for model in (*models, HttpRequestBody)],
         title="Inspect Sentinel: the endpoint for proxies",
         description=f"JSON-RPC 2.0 methods, POSTed to {PATH}. `methods` names the definition that a method's `params` fit, and the definitions that its `result` fits one of. `errors` lists the codes of the JSON-RPC errors that say a call was not judged, and what a proxy hook does on each.",
     )

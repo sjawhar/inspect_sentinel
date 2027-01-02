@@ -40,7 +40,7 @@ RELEASE_BYTES = 1024 * 1024
 """The most bytes of the reply that one `release` output carries. A longer release, such as a whole reply held until it was judged, goes out as several, in order, so that no answer of `next_release` holds more than this beside what waited before it."""
 
 _PROVIDER = "The provider whose format the body is in, such as `anthropic` or `openai`. Where `format` is given, the body is read by `format`, and this can be any name the proxy has for the provider."
-_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens."
+_FORMAT = "Which API the body is written in: `anthropic-messages`, `openai-chat`, `openai-responses`, `openai-responses-compact` for OpenAI's native compaction, a Responses request whose reply is a compaction, `google-generate-content` or `google-stream-generate-content` for Gemini's `generateContent` or `streamGenerateContent` method, which says whether the reply is a stream, or `anthropic-count-tokens`, `openai-responses-input-tokens` or `google-count-tokens` for a request that counts its tokens, whose reply is a count. A proxy that knows says, and the body is then read as that, whatever `provider` is. Without it, the API is worked out from `provider` and the body, a Gemini body is not read, and a request is never taken for a count of its tokens. `http` is no model's: any HTTP request, which `body` describes as an `HttpRequestBody`, and its answer, which is judged in any status and never changed. `provider` is then `http` too, `model` the host, and `headers` every header that the host gets, or that its answer has, the values of a name sent more than once joined by `, `."
 REPLY_HEADERS = "The reply's headers as the provider sent them, without credentials. A proxy hook that has them sends them, for a provider's error too. The sentinel server keeps them with the reply it holds for a model call paused for a person, so that the eval can read that reply as the provider's own. It also keeps them with a provider's error, where they say whether the call may be retried."
 
 
@@ -117,7 +117,7 @@ class RefuseOutput(BaseModel):
 
 
 class ErrorEventOutput(BaseModel):
-    """Send the caller this error event, written in the provider's format, and end the reply. It refuses the turn once something has been sent."""
+    """Send the caller this error event, written in the provider's format, and end the reply. It refuses the turn once something has been sent. An answer in the format `http` that the sentinel stops ends with one also where nothing was sent, and its data is a JSON object whose `error.message` says why."""
 
     kind: Literal["error_event"] = "error_event"
     data: str = Field(description="The event, as base64.")

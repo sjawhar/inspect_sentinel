@@ -18,6 +18,7 @@ from inspect_ai.util import Store
 from pydantic import BaseModel, JsonValue
 
 from .._context import EvalContext, InspectSample, ProxyContext
+from .._step import BeforeToolCall
 from ._exchange import Refuse, Request
 from ._host import ListRecorder, ModelUsed, Record, Stage
 from ._inspect_client import Exchange
@@ -133,6 +134,8 @@ class Tried:
         default_factory=dict[ModelUsed, ModelUsage]
     )
     """For a call no eval follows, what the provider billed for each model the sentinel called while it judged the call, for the record log. An eval's attempt keeps its own, `Attempt.judging_usage`."""
+    http_call: str | None = None
+    """For an HTTP exchange that is no model call, the id of the call its steps are of. Its request is at the stage `tool_call` and its answer at `tool_result`, where a model call's are at `model_input` and `model_output`."""
 
     def steps(self, watched: frozenset[Stage]) -> list[StageOutcome]:
         """The steps of the attempt whose outcome is known, in order: those the sentinel judged, and those its judging stopped short of, which are several where a reply's calls were being judged at once.
@@ -149,13 +152,16 @@ class Tried:
             if stage.judged or why is not None
         ]
         if why is not None and all(stage.judged for stage in self.stages):
-            reached: Stage = (
-                "model_output" if self.standing.request_passed else "model_input"
+            stages: tuple[Stage, Stage] = (
+                ("model_input", "model_output")
+                if self.http_call is None
+                else ("tool_call", "tool_result")
             )
+            reached = stages[1 if self.standing.request_passed else 0]
             if reached in watched and not any(
                 stage.stage == reached for stage in self.stages
             ):
-                steps.append(StageOutcome(reached, reason=why))
+                steps.append(StageOutcome(reached, self.http_call, reason=why))
         return steps
 
 
@@ -764,6 +770,8 @@ class Held:
     """What tells the request's model call from every other, for the count of the calls being judged at once: a try of the same call has the same."""
     call_ids: frozenset[str] = frozenset()
     """The ids of the calls in the request as the client sent it. A Gemini reply's call without an id is given one that none of them has, as the client's next request gives it."""
+    http: BeforeToolCall | None = None
+    """For an HTTP exchange that is no model call, the step its request was judged as, whose call its answer is the result of. None for a model call."""
 
     @property
     def sent(self) -> int:
